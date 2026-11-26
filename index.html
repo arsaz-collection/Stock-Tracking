@@ -1,0 +1,2941 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StockFlow QR Studio — Inventory & Fast Scanner</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    body {
+      font-family: 'Inter', system-ui, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    /* Custom subtle scrollbars for wide Excel-like grids */
+    .excel-scroll::-webkit-scrollbar {
+      height: 8px;
+      width: 8px;
+    }
+    .excel-scroll::-webkit-scrollbar-track {
+      background: #f1f5f9;
+      border-radius: 9999px;
+    }
+    .excel-scroll::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 9999px;
+    }
+    .excel-scroll::-webkit-scrollbar-thumb:hover {
+      background: #94a3b8;
+    }
+    @keyframes scanPulse {
+      0%, 100% { transform: translateY(0); opacity: 0.85; }
+      50% { transform: translateY(118px); opacity: 1; }
+    }
+    .scan-laser {
+      animation: scanPulse 2s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen antialiased selection:bg-indigo-600 selection:text-white">
+  <!-- Main Application Mount Point -->
+  <div id="app" class="min-h-screen flex flex-col"></div>
+
+  <script>
+    /**
+     * =========================================================================
+     * STOCKFLOW QR STUDIO — COMPLETE SINGLE-FILE INVENTORY & SCANNER TOOL
+     * =========================================================================
+     * Architecture Overview:
+     * 1. Persistent State Store: Uses in-memory reactive state synced with
+     *    localStorage so entries, edits, operator sessions, and sync backups
+     *    persist cleanly across refreshes, plus JSON/CSV import/export & seed reset.
+     * 2. Seed Dataset: Pre-populated with all 46 MASTER SKUs across DN-06,
+     *    DN-07, DN-29, DN-39, DN-47, DN-57, DN-NP and sizes XS..4XL, along
+     *    with SALE, Return Dress, and PURCHASE entries from the workbook.
+     * 3. Smart Fast Scanner Engine: Enforces strict MASTER SKU lookup,
+     *    auto-jumps focus (SKU -> TRACKING ID / QTY -> Auto-Save -> SKU),
+     *    warns on duplicate Tracking IDs, supports Fake RTO (QTY = 0), and
+     *    provides a mobile camera scanner modal (BarcodeDetector + fallback).
+     * 4. Excel-Style Views & Inline Editor: Mirrors SALE, Return Dress,
+     *    PURCHASE, MASTER, and IN & OUT matrix sheets with live recalculation
+     *    of AVAILABLE = PURCHASE - SALE + RETURN, search/filters, and modals.
+     * =========================================================================
+     */
+
+    const STORAGE_KEY = 'stockflow_qr_studio_state_v1';
+    const DESIGNS_ORDER = ['DN-06', 'DN-07', 'DN-29', 'DN-39', 'DN-47', 'DN-57', 'DN-NP'];
+    const SIZES_ORDER = ['XS', 'S', 'M', 'L', 'XL', 'XXL', '3XL', '4XL'];
+    const PACKED_BY_OPTIONS = ['Azaz', 'Sama', 'Imran', 'Faizan', 'Desk-1'];
+    const RETURN_TAG_CHIPS = [
+      'RTO',
+      'Customer Return',
+      'Cancelled',
+      'Valmo',
+      'Xpress Bees',
+      'Delhivery',
+      'Shifa',
+      'Juned',
+      'Nadim',
+    ];
+
+    /**
+     * Parses a canonical SKU ID like "DN-06-S" or "DN-NP-3XL" into { design, size }.
+     * Returns null if format does not match known design & size.
+     */
+    function parseSkuParts(skuId) {
+      if (!skuId || typeof skuId !== 'string') return null;
+      const clean = skuId.trim().toUpperCase();
+      for (const size of [...SIZES_ORDER].sort((a, b) => b.length - a.length)) {
+        const suffix = '-' + size;
+        if (clean.endsWith(suffix)) {
+          const design = clean.slice(0, -suffix.length);
+          if (DESIGNS_ORDER.includes(design)) {
+            return { design, size };
+          }
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Returns today's date in YYYY-MM-DD format (local timezone).
+     */
+    function getTodayIso() {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, '0');
+      const d = String(now.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+
+    /**
+     * Generates a unique readable ID.
+     */
+    function uid(prefix = 'id') {
+      return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    }
+
+    /**
+     * Escapes HTML special characters to prevent XSS in dynamic templates.
+     */
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    /**
+     * Builds the initial seed dataset matching "05 - Only Stock Tracking Sheet.xlsx".
+     */
+    function createInitialSeedData() {
+      const rawMasterSeed = [
+        ['DN-06-S', 35, 15, 5], ['DN-06-M', 26, 28, 7], ['DN-06-L', 24, 21, 5],
+        ['DN-06-XL', 23, 15, 3], ['DN-06-XXL', 16, 13, 3], ['DN-06-3XL', 16, 10, 2],
+        ['DN-06-4XL', 9, 6, 1],
+        ['DN-07-S', 18, 11, 2], ['DN-07-M', 20, 13, 3], ['DN-07-L', 16, 12, 2],
+        ['DN-07-XL', 12, 8, 1], ['DN-07-XXL', 9, 5, 1], ['DN-07-3XL', 6, 3, 0],
+        ['DN-29-S', 22, 14, 3], ['DN-29-M', 24, 16, 4], ['DN-29-L', 20, 13, 2],
+        ['DN-29-XL', 15, 10, 2], ['DN-29-XXL', 12, 7, 1], ['DN-29-3XL', 8, 4, 1],
+        ['DN-29-4XL', 5, 2, 0],
+        ['DN-39-S', 19, 12, 2], ['DN-39-M', 25, 18, 4], ['DN-39-L', 18, 11, 2],
+        ['DN-39-XL', 14, 9, 1], ['DN-39-XXL', 10, 6, 1], ['DN-39-3XL', 7, 3, 0],
+        ['DN-47-S', 17, 10, 2], ['DN-47-M', 21, 14, 3], ['DN-47-L', 16, 10, 2],
+        ['DN-47-XL', 13, 8, 1], ['DN-47-XXL', 9, 5, 1], ['DN-47-3XL', 6, 3, 0],
+        ['DN-NP-XS', 8, 4, 1], ['DN-NP-S', 18, 11, 2], ['DN-NP-M', 22, 15, 3],
+        ['DN-NP-L', 19, 12, 2], ['DN-NP-XL', 15, 9, 2], ['DN-NP-XXL', 11, 6, 1],
+        ['DN-NP-3XL', 8, 4, 1], ['DN-NP-4XL', 5, 2, 0],
+        ['DN-57-S', 16, 9, 2], ['DN-57-M', 20, 13, 3], ['DN-57-L', 15, 9, 2],
+        ['DN-57-XL', 12, 7, 1], ['DN-57-XXL', 8, 4, 1], ['DN-57-3XL', 5, 2, 0],
+      ];
+
+      // Note: In MASTER, we store baseline opening totals so that live entries
+      // dynamically update PURCHASE, SALE, RETURN, and AVAILABLE = P - S + R.
+      // To avoid double-counting sample rows while keeping exact baseline totals,
+      // baseline opening values are set cleanly and sample rows are included right below.
+      const master = rawMasterSeed.map(([skuId, p, s, r]) => {
+        const parts = parseSkuParts(skuId);
+        return {
+          skuId,
+          design: parts ? parts.design : skuId.split('-').slice(0, 2).join('-'),
+          size: parts ? parts.size : skuId.split('-').pop(),
+          basePurchase: p,
+          baseSale: s,
+          baseReturn: r,
+        };
+      });
+
+      const saleRows = [
+        { id: 's_1', date: '2026-09-09', skuId: 'DN-39-M', trackingId: 'VL0085102938471', qty: 1, packedBy: 'Azaz' },
+        { id: 's_2', date: '2026-09-09', skuId: 'DN-06-S', trackingId: 'VL0085102938472', qty: 1, packedBy: 'Azaz' },
+        { id: 's_3', date: '2026-09-10', skuId: 'DN-39-M', trackingId: 'VL0085102938473', qty: 1, packedBy: 'Sama' },
+        { id: 's_4', date: '2026-09-14', skuId: 'DN-NP-M', trackingId: '134096148120111', qty: 1, packedBy: 'Azaz' },
+        { id: 's_5', date: '2026-09-18', skuId: 'DN-06-L', trackingId: 'VL0085435843048', qty: 1, packedBy: 'Sama' },
+        { id: 's_6', date: '2026-09-19', skuId: 'DN-39-M', trackingId: 'VL0085380791449', qty: 1, packedBy: 'Azaz' },
+        { id: 's_7', date: '2026-10-04', skuId: 'DN-29-M', trackingId: '134096148129901', qty: 1, packedBy: 'Azaz' },
+        { id: 's_8', date: '2026-10-12', skuId: 'DN-47-L', trackingId: 'VL0085991827364', qty: 1, packedBy: 'Sama' },
+      ];
+
+      const returnRows = [
+        { id: 'r_1', date: '2026-09-16', skuId: 'DN-06-M', trackingId: '134096148125616', orderIdTag: 'Shifa', qty: 1, takenBy: 'Azaz', isFakeRto: false },
+        { id: 'r_2', date: '2026-09-18', skuId: 'DN-06-L', trackingId: 'VL0085435843048', orderIdTag: 'Cancelled', qty: 1, takenBy: 'Sama', isFakeRto: false },
+        { id: 'r_3', date: '2026-09-19', skuId: 'DN-39-M', trackingId: 'VL0085380791449', orderIdTag: 'Juned', qty: 1, takenBy: 'Azaz', isFakeRto: false },
+        { id: 'r_4', date: '2026-10-02', skuId: 'DN-NP-S', trackingId: '134096148127700', orderIdTag: 'RTO', qty: 1, takenBy: 'Sama', isFakeRto: false },
+        { id: 'r_5', date: '2026-10-08', skuId: 'DN-06-S', trackingId: 'VL0085771122334', orderIdTag: 'Customer Return', qty: 0, takenBy: 'Fake RTO Azaz', isFakeRto: true },
+      ];
+
+      const purchaseRows = [
+        { id: 'p_1', date: '2026-08-23', skuId: 'DN-NP-M', qty: 1, note: 'Opening Batch A' },
+        { id: 'p_2', date: '2026-08-24', skuId: 'DN-06-S', qty: 5, note: 'Stitching Lot 1' },
+        { id: 'p_3', date: '2026-08-24', skuId: 'DN-06-M', qty: 5, note: 'Stitching Lot 1' },
+        { id: 'p_4', date: '2026-09-01', skuId: 'DN-39-M', qty: 6, note: 'Restock Lot 2' },
+        { id: 'p_5', date: '2026-09-05', skuId: 'DN-57-M', qty: 4, note: 'New Design Sample' },
+      ];
+
+      return {
+        master,
+        saleRows,
+        returnRows,
+        purchaseRows,
+        lastSyncAt: new Date().toISOString(),
+        cloudWorkspaceId: 'WS-APPAREL-05',
+      };
+    }
+
+    /**
+     * Application State Container
+     */
+    const state = {
+      // Auth / Operator Session
+      user: {
+        isLoggedIn: false,
+        name: 'Azaz (Floor Lead)',
+        email: 'operator@stockflow.local',
+        role: 'Admin & Scanner',
+        deviceLabel: 'Web / Mobile Session',
+        loginAt: null,
+      },
+      // Workspace Data
+      data: createInitialSeedData(),
+      // Active Navigation
+      activeView: 'scanner', // 'scanner' | 'SALE' | 'Return Dress' | 'PURCHASE' | 'MASTER' | 'IN & OUT'
+      scannerMode: 'SALE', // 'SALE' | 'RETURN' | 'PURCHASE'
+      // Scanner Form State
+      scanForm: {
+        date: getTodayIso(),
+        skuInput: '',
+        trackingInput: '',
+        qty: 1,
+        packedBy: 'Azaz',
+        orderIdTag: 'RTO',
+        takenBy: 'Azaz',
+        isFakeRto: false,
+        purchaseNote: '',
+        autoJump: true,
+        continuousAutoSave: true,
+        duplicateWarning: null,
+        feedback: null, // { type: 'success' | 'error' | 'warning', title: string, detail: string }
+      },
+      // Camera Modal State
+      cameraModal: {
+        open: false,
+        targetField: 'sku', // 'sku' | 'tracking'
+        statusText: 'Camera ready',
+        streamActive: false,
+        simulatedSku: 'DN-06-M',
+        simulatedTracking: 'VL0085994411223',
+      },
+      // Table Filters & Inline/Modal Editor State
+      filters: {
+        search: '',
+        design: 'ALL',
+        size: 'ALL',
+        person: 'ALL',
+        matrixMetric: 'AVAILABLE', // 'AVAILABLE' | 'PURCHASE' | 'SALE' | 'RETURN'
+      },
+      editModal: {
+        open: false,
+        sheetType: null, // 'SALE' | 'RETURN' | 'PURCHASE' | 'MASTER'
+        rowId: null,
+        draft: {},
+      },
+      confirmModal: {
+        open: false,
+        title: '',
+        message: '',
+        actionLabel: 'Confirm',
+        danger: true,
+        onConfirm: null,
+      },
+      syncModalOpen: false,
+      toast: null,
+    };
+
+    let cameraStream = null;
+    let barcodeDetectorTimer = null;
+    let toastTimeout = null;
+
+    /**
+     * Saves current state to localStorage safely.
+     */
+    function persistState() {
+      try {
+        const payload = {
+          user: state.user,
+          data: {
+            ...state.data,
+            lastSyncAt: new Date().toISOString(),
+          },
+          scannerMode: state.scannerMode,
+          scanForm: {
+            ...state.scanForm,
+            feedback: null,
+            duplicateWarning: null,
+          },
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      } catch (err) {
+        console.warn('Could not persist state to localStorage:', err);
+      }
+    }
+
+    /**
+     * Loads persisted state from localStorage if available.
+     */
+    function loadPersistedState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed.user) {
+          state.user = { ...state.user, ...parsed.user };
+        }
+        if (parsed.data && Array.isArray(parsed.data.master)) {
+          state.data = {
+            ...createInitialSeedData(),
+            ...parsed.data,
+          };
+        }
+        if (parsed.scannerMode) {
+          state.scannerMode = parsed.scannerMode;
+        }
+        if (parsed.scanForm) {
+          state.scanForm = {
+            ...state.scanForm,
+            ...parsed.scanForm,
+            date: parsed.scanForm.date || getTodayIso(),
+          };
+        }
+      } catch (err) {
+        console.warn('Failed to parse persisted state:', err);
+      }
+    }
+
+    /**
+     * Displays a short-lived non-blocking toast notification.
+     */
+    function showToast(message, type = 'info') {
+      state.toast = { message, type };
+      renderToast();
+      if (toastTimeout) clearTimeout(toastTimeout);
+      toastTimeout = setTimeout(() => {
+        state.toast = null;
+        renderToast();
+      }, 3200);
+    }
+
+    /**
+     * Computes live metrics for every MASTER SKU:
+     * totalPurchase, totalSale, totalReturn, available = totalPurchase - totalSale + totalReturn.
+     */
+    function computeMasterMetrics() {
+      const pDelta = {};
+      const sDelta = {};
+      const rDelta = {};
+
+      for (const row of state.data.purchaseRows) {
+        const sku = (row.skuId || '').trim().toUpperCase();
+        pDelta[sku] = (pDelta[sku] || 0) + (Number(row.qty) || 0);
+      }
+      for (const row of state.data.saleRows) {
+        const sku = (row.skuId || '').trim().toUpperCase();
+        sDelta[sku] = (sDelta[sku] || 0) + (Number(row.qty) || 0);
+      }
+      for (const row of state.data.returnRows) {
+        const sku = (row.skuId || '').trim().toUpperCase();
+        rDelta[sku] = (rDelta[sku] || 0) + (Number(row.qty) || 0);
+      }
+
+      return state.data.master.map((m) => {
+        const sku = m.skuId.trim().toUpperCase();
+        const purchase = (Number(m.basePurchase) || 0) + (pDelta[sku] || 0);
+        const sale = (Number(m.baseSale) || 0) + (sDelta[sku] || 0);
+        const ret = (Number(m.baseReturn) || 0) + (rDelta[sku] || 0);
+        const available = purchase - sale + ret;
+        return {
+          ...m,
+          skuId: sku,
+          purchase,
+          sale,
+          returnQty: ret,
+          available,
+        };
+      });
+    }
+
+    /**
+     * Looks up a single SKU in computed MASTER metrics.
+     */
+    function findMasterSku(skuInput) {
+      const clean = (skuInput || '').trim().toUpperCase();
+      if (!clean) return null;
+      const metrics = computeMasterMetrics();
+      return metrics.find((item) => item.skuId === clean) || null;
+    }
+
+    /**
+     * Finds prior occurrences of a tracking ID across SALE and Return Dress rows.
+     */
+    function findDuplicateTracking(trackingInput, ignoreRowId = null) {
+      const clean = (trackingInput || '').trim().toUpperCase();
+      if (!clean || clean.length < 3) return [];
+      const matches = [];
+      for (const r of state.data.saleRows) {
+        if (r.id === ignoreRowId) continue;
+        if ((r.trackingId || '').trim().toUpperCase() === clean) {
+          matches.push({ sheet: 'SALE', date: r.date, skuId: r.skuId, detail: `Packed by ${r.packedBy}` });
+        }
+      }
+      for (const r of state.data.returnRows) {
+        if (r.id === ignoreRowId) continue;
+        if ((r.trackingId || '').trim().toUpperCase() === clean) {
+          matches.push({ sheet: 'Return Dress', date: r.date, skuId: r.skuId, detail: r.orderIdTag || r.takenBy });
+        }
+      }
+      return matches;
+    }
+
+    /**
+     * Focuses an input element by ID smoothly.
+     */
+    function focusInput(elementId, selectAll = false) {
+      requestAnimationFrame(() => {
+        const el = document.getElementById(elementId);
+        if (el) {
+          el.focus();
+          if (selectAll && typeof el.select === 'function') {
+            el.select();
+          }
+        }
+      });
+    }
+
+    /**
+     * Handles SKU input changes with strict MASTER validation & optional auto-jump.
+     */
+    function handleSkuChange(rawValue, triggerAutoJump = false) {
+      const upper = (rawValue || '').toUpperCase();
+      state.scanForm.skuInput = upper;
+      const trimmed = upper.trim();
+
+      if (!trimmed) {
+        state.scanForm.feedback = null;
+        updateSkuStatusBanner();
+        return;
+      }
+
+      const matched = findMasterSku(trimmed);
+      if (matched) {
+        state.scanForm.feedback = {
+          type: 'success',
+          title: `Valid MASTER SKU: ${matched.skuId}`,
+          detail: `${matched.design} • Size ${matched.size} • Live Stock: ${matched.available} pcs`,
+        };
+        updateSkuStatusBanner();
+
+        if (triggerAutoJump && state.scanForm.autoJump) {
+          if (state.scannerMode === 'PURCHASE') {
+            focusInput('scan-qty-input', true);
+          } else {
+            focusInput('scan-tracking-input', true);
+          }
+        }
+      } else {
+        // Check if user is still mid-typing a prefix of a valid SKU
+        const isPrefix = computeMasterMetrics().some((m) => m.skuId.startsWith(trimmed));
+        if (!isPrefix || triggerAutoJump) {
+          state.scanForm.feedback = {
+            type: 'error',
+            title: `Blocked: "${trimmed}" MASTER mein nahi hai!`,
+            detail: 'Sirf valid MASTER SKU ID (jaise DN-06-S, DN-NP-M) hi accept hogi.',
+          };
+          updateSkuStatusBanner();
+        } else {
+          state.scanForm.feedback = {
+            type: 'warning',
+            title: `Checking SKU: ${trimmed}`,
+            detail: 'Scanner Enter/Tab dabate hi MASTER list se verify hoga.',
+          };
+          updateSkuStatusBanner();
+        }
+      }
+    }
+
+    /**
+     * Updates just the SKU validation banner without losing input focus.
+     */
+    function updateSkuStatusBanner() {
+      const banner = document.getElementById('sku-validation-banner');
+      if (!banner) return;
+      banner.innerHTML = renderSkuBannerHtml();
+    }
+
+    /**
+     * Handles Tracking ID changes and checks for duplicates.
+     */
+    function handleTrackingChange(rawValue) {
+      const upper = (rawValue || '').toUpperCase();
+      state.scanForm.trackingInput = upper;
+      const clean = upper.trim();
+      const dupes = findDuplicateTracking(clean);
+      state.scanForm.duplicateWarning = dupes.length > 0 ? dupes : null;
+      const warnEl = document.getElementById('tracking-duplicate-warning');
+      if (warnEl) {
+        warnEl.innerHTML = renderDuplicateWarningHtml();
+      }
+    }
+
+    /**
+     * Commits a scan entry for the current scannerMode ('SALE' | 'RETURN' | 'PURCHASE').
+     */
+    function submitScanEntry(e) {
+      if (e) e.preventDefault();
+
+      const form = state.scanForm;
+      const skuClean = (form.skuInput || '').trim().toUpperCase();
+      const matchedSku = findMasterSku(skuClean);
+
+      if (!matchedSku) {
+        form.feedback = {
+          type: 'error',
+          title: `Invalid SKU "${skuClean || '(empty)'}" — Entry Blocked`,
+          detail: 'SKU ID MASTER sheet mein honi chahiye. Pehle valid SKU scan/select karein.',
+        };
+        render();
+        focusInput('scan-sku-input', true);
+        return;
+      }
+
+      const dateVal = form.date || getTodayIso();
+
+      if (state.scannerMode === 'SALE') {
+        const trackingClean = (form.trackingInput || '').trim().toUpperCase();
+        if (!trackingClean) {
+          form.feedback = {
+            type: 'error',
+            title: 'TRACKING ID zaroori hai',
+            detail: `SKU ${matchedSku.skuId} valid hai — ab TRACKING ID scan ya enter karein.`,
+          };
+          render();
+          focusInput('scan-tracking-input', true);
+          return;
+        }
+
+        const qtyVal = Math.max(1, parseInt(form.qty, 10) || 1);
+        const newRow = {
+          id: uid('sale'),
+          date: dateVal,
+          skuId: matchedSku.skuId,
+          trackingId: trackingClean,
+          qty: qtyVal,
+          packedBy: form.packedBy || 'Azaz',
+        };
+        state.data.saleRows.unshift(newRow);
+        persistState();
+
+        const updatedSku = findMasterSku(matchedSku.skuId);
+        form.feedback = {
+          type: 'success',
+          title: `SALE Saved: ${matchedSku.skuId} → ${trackingClean}`,
+          detail: `Qty ${qtyVal} • Packed by ${newRow.packedBy} • New Stock: ${updatedSku ? updatedSku.available : '?'} pcs`,
+        };
+        form.skuInput = '';
+        form.trackingInput = '';
+        form.qty = 1;
+        form.duplicateWarning = null;
+        showToast(`Sale saved (${matchedSku.skuId} • ${trackingClean})`, 'success');
+        render();
+        if (form.continuousAutoSave || form.autoJump) {
+          focusInput('scan-sku-input', false);
+        }
+        return;
+      }
+
+      if (state.scannerMode === 'RETURN') {
+        const trackingClean = (form.trackingInput || '').trim().toUpperCase();
+        if (!trackingClean) {
+          form.feedback = {
+            type: 'error',
+            title: 'TRACKING ID zaroori hai',
+            detail: 'Return / RTO / Cancelled entry ke liye TRACKING ID enter karein.',
+          };
+          render();
+          focusInput('scan-tracking-input', true);
+          return;
+        }
+
+        const qtyVal = form.isFakeRto ? 0 : Math.max(0, parseInt(form.qty, 10) || 0);
+        const takenByVal = form.isFakeRto
+          ? (form.takenBy.toLowerCase().includes('fake') ? form.takenBy : `Fake RTO ${form.takenBy || 'Azaz'}`)
+          : (form.takenBy || 'Azaz');
+
+        const newRow = {
+          id: uid('ret'),
+          date: dateVal,
+          skuId: matchedSku.skuId,
+          trackingId: trackingClean,
+          orderIdTag: (form.orderIdTag || 'RTO').trim(),
+          qty: qtyVal,
+          takenBy: takenByVal,
+          isFakeRto: Boolean(form.isFakeRto),
+        };
+        state.data.returnRows.unshift(newRow);
+        persistState();
+
+        const updatedSku = findMasterSku(matchedSku.skuId);
+        form.feedback = {
+          type: form.isFakeRto ? 'warning' : 'success',
+          title: form.isFakeRto
+            ? `Fake RTO Logged (QTY = 0): ${matchedSku.skuId}`
+            : `Return Saved: ${matchedSku.skuId} (+${qtyVal} pcs)`,
+          detail: `Tag: ${newRow.orderIdTag} • By: ${newRow.takenBy} • Live Stock: ${updatedSku ? updatedSku.available : '?'} pcs`,
+        };
+        form.skuInput = '';
+        form.trackingInput = '';
+        form.qty = form.isFakeRto ? 0 : 1;
+        form.duplicateWarning = null;
+        showToast(form.isFakeRto ? 'Fake RTO logged with QTY = 0' : `Return saved (${matchedSku.skuId})`, 'success');
+        render();
+        if (form.autoJump || form.continuousAutoSave) {
+          focusInput('scan-sku-input', false);
+        }
+        return;
+      }
+
+      if (state.scannerMode === 'PURCHASE') {
+        const qtyVal = Math.max(1, parseInt(form.qty, 10) || 1);
+        const newRow = {
+          id: uid('pur'),
+          date: dateVal,
+          skuId: matchedSku.skuId,
+          qty: qtyVal,
+          note: (form.purchaseNote || '').trim() || 'Stock Inward',
+        };
+        state.data.purchaseRows.unshift(newRow);
+        persistState();
+
+        const updatedSku = findMasterSku(matchedSku.skuId);
+        form.feedback = {
+          type: 'success',
+          title: `PURCHASE Added: +${qtyVal} pcs of ${matchedSku.skuId}`,
+          detail: `Note: ${newRow.note} • New Live Stock: ${updatedSku ? updatedSku.available : '?'} pcs`,
+        };
+        form.skuInput = '';
+        form.qty = 1;
+        form.purchaseNote = '';
+        showToast(`Purchase added (+${qtyVal} ${matchedSku.skuId})`, 'success');
+        render();
+        if (form.autoJump || form.continuousAutoSave) {
+          focusInput('scan-sku-input', false);
+        }
+      }
+    }
+
+    /**
+     * Toggles Fake RTO mode and automatically sets QTY = 0 when enabled.
+     */
+    function toggleFakeRto(enabled) {
+      state.scanForm.isFakeRto = Boolean(enabled);
+      if (state.scanForm.isFakeRto) {
+        state.scanForm.qty = 0;
+        if (!state.scanForm.takenBy.toLowerCase().includes('fake')) {
+          state.scanForm.takenBy = `Fake RTO ${state.scanForm.takenBy || 'Azaz'}`;
+        }
+      } else {
+        state.scanForm.qty = 1;
+        state.scanForm.takenBy = state.scanForm.takenBy.replace(/^Fake RTO\s*/i, '') || 'Azaz';
+      }
+      render();
+    }
+
+    /**
+     * Opens the Mobile / Webcam QR & Barcode Scanner Modal.
+     */
+    async function openCameraScanner(targetField) {
+      state.cameraModal.open = true;
+      state.cameraModal.targetField = targetField;
+      state.cameraModal.statusText = 'Requesting camera access...';
+      state.cameraModal.streamActive = false;
+      render();
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        state.cameraModal.statusText = 'Camera API unavailable in this browser — use instant test scan or manual input below.';
+        render();
+        return;
+      }
+
+      try {
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+        state.cameraModal.streamActive = true;
+        state.cameraModal.statusText = 'Point camera at QR / Barcode (or tap Instant Scan below)';
+        render();
+
+        const videoEl = document.getElementById('scanner-video-preview');
+        if (videoEl && cameraStream) {
+          videoEl.srcObject = cameraStream;
+          await videoEl.play().catch(() => {});
+        }
+
+        // If native BarcodeDetector is supported, poll frames automatically
+        if ('BarcodeDetector' in window) {
+          try {
+            const detector = new window.BarcodeDetector({
+              formats: ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'data_matrix'],
+            });
+            barcodeDetectorTimer = setInterval(async () => {
+              const vid = document.getElementById('scanner-video-preview');
+              if (!vid || vid.readyState < 2 || !state.cameraModal.open) return;
+              try {
+                const barcodes = await detector.detect(vid);
+                if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+                  applyScannedCode(barcodes[0].rawValue);
+                }
+              } catch (_) {
+                // Ignore transient frame detection errors
+              }
+            }, 350);
+          } catch (_) {
+            // Fallback gracefully to manual/instant scan
+          }
+        }
+      } catch (err) {
+        state.cameraModal.streamActive = false;
+        state.cameraModal.statusText = 'Camera permission denied/unavailable — use Instant Scan sample or type code.';
+        render();
+      }
+    }
+
+    /**
+     * Stops active camera stream and closes the scanner modal.
+     */
+    function closeCameraScanner() {
+      if (barcodeDetectorTimer) {
+        clearInterval(barcodeDetectorTimer);
+        barcodeDetectorTimer = null;
+      }
+      if (cameraStream) {
+        cameraStream.getTracks().forEach((t) => t.stop());
+        cameraStream = null;
+      }
+      state.cameraModal.open = false;
+      state.cameraModal.streamActive = false;
+      render();
+    }
+
+    /**
+     * Applies a scanned value from camera/modal into SKU or Tracking input and triggers auto-jump.
+     */
+    function applyScannedCode(rawCode) {
+      const cleaned = (rawCode || '').trim().toUpperCase();
+      if (!cleaned) return;
+      const target = state.cameraModal.targetField;
+      closeCameraScanner();
+
+      if (target === 'sku') {
+        handleSkuChange(cleaned, true);
+        render();
+        if (state.scannerMode === 'PURCHASE') {
+          focusInput('scan-qty-input', true);
+        } else {
+          focusInput('scan-tracking-input', true);
+        }
+      } else {
+        handleTrackingChange(cleaned);
+        render();
+        if (state.scannerMode === 'SALE' && state.scanForm.continuousAutoSave) {
+          submitScanEntry();
+        } else {
+          focusInput('scan-tracking-input', false);
+        }
+      }
+    }
+
+    /**
+     * Opens Edit Modal for SALE, RETURN, PURCHASE, or MASTER rows.
+     */
+    function openEditModal(sheetType, rowId) {
+      let draft = {};
+      if (sheetType === 'SALE') {
+        const found = state.data.saleRows.find((r) => r.id === rowId);
+        if (!found) return;
+        draft = { ...found };
+      } else if (sheetType === 'RETURN') {
+        const found = state.data.returnRows.find((r) => r.id === rowId);
+        if (!found) return;
+        draft = { ...found };
+      } else if (sheetType === 'PURCHASE') {
+        const found = state.data.purchaseRows.find((r) => r.id === rowId);
+        if (!found) return;
+        draft = { ...found };
+      } else if (sheetType === 'MASTER') {
+        const found = state.data.master.find((m) => m.skuId === rowId);
+        if (!found) return;
+        draft = {
+          skuId: found.skuId,
+          design: found.design,
+          size: found.size,
+          basePurchase: found.basePurchase,
+          baseSale: found.baseSale,
+          baseReturn: found.baseReturn,
+        };
+      }
+
+      state.editModal = {
+        open: true,
+        sheetType,
+        rowId,
+        draft,
+      };
+      render();
+    }
+
+    /**
+     * Saves edits from Edit Modal back into state with validation.
+     */
+    function saveEditModal(e) {
+      e.preventDefault();
+      const { sheetType, rowId, draft } = state.editModal;
+
+      if (sheetType === 'MASTER') {
+        const idx = state.data.master.findIndex((m) => m.skuId === rowId);
+        if (idx !== -1) {
+          state.data.master[idx] = {
+            ...state.data.master[idx],
+            basePurchase: Math.max(0, parseInt(draft.basePurchase, 10) || 0),
+            baseSale: Math.max(0, parseInt(draft.baseSale, 10) || 0),
+            baseReturn: Math.max(0, parseInt(draft.baseReturn, 10) || 0),
+          };
+          persistState();
+          showToast(`Updated MASTER baseline for ${rowId}`, 'success');
+        }
+        state.editModal.open = false;
+        render();
+        return;
+      }
+
+      const skuUpper = (draft.skuId || '').trim().toUpperCase();
+      const validSku = findMasterSku(skuUpper);
+      if (!validSku) {
+        showToast(`SKU "${skuUpper}" MASTER list mein nahi hai!`, 'error');
+        return;
+      }
+
+      if (sheetType === 'SALE') {
+        const idx = state.data.saleRows.findIndex((r) => r.id === rowId);
+        if (idx !== -1) {
+          state.data.saleRows[idx] = {
+            ...state.data.saleRows[idx],
+            date: draft.date || getTodayIso(),
+            skuId: validSku.skuId,
+            trackingId: (draft.trackingId || '').trim().toUpperCase(),
+            qty: Math.max(1, parseInt(draft.qty, 10) || 1),
+            packedBy: (draft.packedBy || 'Azaz').trim(),
+          };
+          persistState();
+          showToast(`Updated SALE row (${validSku.skuId})`, 'success');
+        }
+      } else if (sheetType === 'RETURN') {
+        const idx = state.data.returnRows.findIndex((r) => r.id === rowId);
+        if (idx !== -1) {
+          const qtyNum = Math.max(0, parseInt(draft.qty, 10) || 0);
+          state.data.returnRows[idx] = {
+            ...state.data.returnRows[idx],
+            date: draft.date || getTodayIso(),
+            skuId: validSku.skuId,
+            trackingId: (draft.trackingId || '').trim().toUpperCase(),
+            orderIdTag: (draft.orderIdTag || '').trim(),
+            qty: qtyNum,
+            takenBy: (draft.takenBy || '').trim(),
+            isFakeRto: Boolean(draft.isFakeRto) || qtyNum === 0,
+          };
+          persistState();
+          showToast(`Updated Return Dress row (${validSku.skuId})`, 'success');
+        }
+      } else if (sheetType === 'PURCHASE') {
+        const idx = state.data.purchaseRows.findIndex((r) => r.id === rowId);
+        if (idx !== -1) {
+          state.data.purchaseRows[idx] = {
+            ...state.data.purchaseRows[idx],
+            date: draft.date || getTodayIso(),
+            skuId: validSku.skuId,
+            qty: Math.max(1, parseInt(draft.qty, 10) || 1),
+            note: (draft.note || '').trim(),
+          };
+          persistState();
+          showToast(`Updated PURCHASE row (${validSku.skuId})`, 'success');
+        }
+      }
+
+      state.editModal.open = false;
+      render();
+    }
+
+    /**
+     * Opens a custom confirmation modal (never browser confirm()).
+     */
+    function openConfirmModal(title, message, actionLabel, onConfirm) {
+      state.confirmModal = {
+        open: true,
+        title,
+        message,
+        actionLabel: actionLabel || 'Delete',
+        danger: true,
+        onConfirm,
+      };
+      render();
+    }
+
+    /**
+     * Deletes a row by sheet type and ID.
+     */
+    function deleteRowById(sheetType, rowId) {
+      if (sheetType === 'SALE') {
+        state.data.saleRows = state.data.saleRows.filter((r) => r.id !== rowId);
+      } else if (sheetType === 'RETURN') {
+        state.data.returnRows = state.data.returnRows.filter((r) => r.id !== rowId);
+      } else if (sheetType === 'PURCHASE') {
+        state.data.purchaseRows = state.data.purchaseRows.filter((r) => r.id !== rowId);
+      }
+      persistState();
+      showToast(`${sheetType} entry deleted`, 'info');
+      render();
+    }
+
+    /**
+     * Adds a new SKU to MASTER if design + size is valid and not duplicate.
+     */
+    function addNewMasterSku(design, size, basePurchase) {
+      const cleanDesign = (design || '').trim().toUpperCase();
+      const cleanSize = (size || '').trim().toUpperCase();
+      if (!DESIGNS_ORDER.includes(cleanDesign) || !SIZES_ORDER.includes(cleanSize)) {
+        showToast('Valid Design (DN-06..DN-NP) aur Size (XS..4XL) chunein.', 'error');
+        return;
+      }
+      const skuId = `${cleanDesign}-${cleanSize}`;
+      if (state.data.master.some((m) => m.skuId === skuId)) {
+        showToast(`${skuId} pehle se MASTER mein maujood hai!`, 'error');
+        return;
+      }
+      state.data.master.push({
+        skuId,
+        design: cleanDesign,
+        size: cleanSize,
+        basePurchase: Math.max(0, parseInt(basePurchase, 10) || 0),
+        baseSale: 0,
+        baseReturn: 0,
+      });
+      persistState();
+      showToast(`Added ${skuId} to MASTER`, 'success');
+      render();
+    }
+
+    /**
+     * Exports currently active sheet or full dataset to CSV file.
+     */
+    function exportSheetToCsv(mode = 'CURRENT') {
+      let rows = [];
+      let filename = `stockflow_${mode.toLowerCase()}_${getTodayIso()}.csv`;
+
+      if (mode === 'MASTER' || mode === 'IN & OUT') {
+        const metrics = computeMasterMetrics();
+        rows = [
+          ['SKU ID', 'DESIGN', 'SIZE', 'PURCHASE', 'SALE', 'RETURN', 'AVAILABLE'],
+          ...metrics.map((m) => [m.skuId, m.design, m.size, m.purchase, m.sale, m.returnQty, m.available]),
+        ];
+      } else if (mode === 'SALE') {
+        rows = [
+          ['DATE', 'SKU ID', 'TRACKING ID', 'QTY.', 'PACKED BY'],
+          ...state.data.saleRows.map((r) => [r.date, r.skuId, r.trackingId, r.qty, r.packedBy]),
+        ];
+      } else if (mode === 'Return Dress') {
+        rows = [
+          ['DATE', 'SKU ID', 'TRACKING ID', 'ORDER ID / TAG', 'QTY.', 'TAKEN BY'],
+          ...state.data.returnRows.map((r) => [r.date, r.skuId, r.trackingId, r.orderIdTag, r.qty, r.takenBy]),
+        ];
+      } else if (mode === 'PURCHASE') {
+        rows = [
+          ['DATE', 'SKU ID', 'QTY.', 'NOTE'],
+          ...state.data.purchaseRows.map((r) => [r.date, r.skuId, r.qty, r.note || '']),
+        ];
+      } else {
+        // Full workbook dump
+        const metrics = computeMasterMetrics();
+        rows = [
+          ['SHEET', 'DATE', 'SKU ID', 'TRACKING / TAG', 'QTY', 'PERSON / NOTE'],
+          ...state.data.purchaseRows.map((r) => ['PURCHASE', r.date, r.skuId, '', r.qty, r.note || '']),
+          ...state.data.saleRows.map((r) => ['SALE', r.date, r.skuId, r.trackingId, r.qty, r.packedBy]),
+          ...state.data.returnRows.map((r) => ['Return Dress', r.date, r.skuId, `${r.trackingId} | ${r.orderIdTag}`, r.qty, r.takenBy]),
+          ...metrics.map((m) => ['MASTER_SUMMARY', '', m.skuId, `AVAIL:${m.available}`, m.available, `${m.design}/${m.size}`]),
+        ];
+        filename = `stockflow_full_workbook_${getTodayIso()}.csv`;
+      }
+
+      const csvContent = rows
+        .map((cols) =>
+          cols
+            .map((cell) => {
+              const s = String(cell ?? '');
+              if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+                return `"${s.replace(/"/g, '""')}"`;
+              }
+              return s;
+            })
+            .join(',')
+        )
+        .join('\n');
+
+      const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast(`Exported ${filename}`, 'success');
+    }
+
+    /**
+     * Exports full JSON backup so user can transfer across browsers/devices.
+     */
+    function exportJsonBackup() {
+      const jsonStr = JSON.stringify(
+        {
+          app: 'StockFlow QR Studio',
+          exportedAt: new Date().toISOString(),
+          user: state.user,
+          data: state.data,
+        },
+        null,
+        2
+      );
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `stockflow_backup_${getTodayIso()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('JSON Backup downloaded', 'success');
+    }
+
+    /**
+     * Imports a JSON backup file into the workspace.
+     */
+    function handleJsonFileImport(file) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        try {
+          const parsed = JSON.parse(ev.target.result);
+          const incomingData = parsed.data || parsed;
+          if (!Array.isArray(incomingData.master)) {
+            showToast('Invalid backup JSON: MASTER array missing.', 'error');
+            return;
+          }
+          state.data = {
+            ...createInitialSeedData(),
+            ...incomingData,
+            lastSyncAt: new Date().toISOString(),
+          };
+          persistState();
+          state.syncModalOpen = false;
+          showToast('Workspace restored from backup!', 'success');
+          render();
+        } catch (err) {
+          showToast('Could not parse JSON file.', 'error');
+        }
+      };
+      reader.readAsText(file);
+    }
+
+    /**
+     * Resets workspace back to original Excel seed dataset.
+     */
+    function resetToExcelSeed() {
+      state.data = createInitialSeedData();
+      state.scanForm.feedback = null;
+      state.scanForm.duplicateWarning = null;
+      persistState();
+      showToast('Reset to Excel Seed ("05 - Only Stock Tracking Sheet.xlsx")', 'info');
+      render();
+    }
+
+    /**
+     * Logs in operator (demo quick login or custom email/PIN).
+     */
+    function loginOperator(name, email, pinOrRole) {
+      state.user = {
+        isLoggedIn: true,
+        name: (name || 'Floor Operator').trim(),
+        email: (email || 'operator@stockflow.local').trim(),
+        role: pinOrRole || 'Scanner & Inventory',
+        deviceLabel: /Mobi|Android|iPhone/i.test(navigator.userAgent) ? 'Mobile Device' : 'Desktop / Browser',
+        loginAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      };
+      persistState();
+      showToast(`Welcome, ${state.user.name}!`, 'success');
+      render();
+      focusInput('scan-sku-input', false);
+    }
+
+    /**
+     * Logs out current operator session.
+     */
+    function logoutOperator() {
+      state.user.isLoggedIn = false;
+      persistState();
+      render();
+    }
+
+    /**
+     * =========================================================================
+     * UI RENDERERS
+     * =========================================================================
+     */
+
+    function renderLoginScreen() {
+      const metrics = computeMasterMetrics();
+      const totalAvail = metrics.reduce((acc, m) => acc + m.available, 0);
+
+      return `
+        <div class="min-h-screen bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 flex items-center justify-center p-4">
+          <div class="w-full max-w-4xl grid grid-cols-1 lg:grid-cols-12 bg-white rounded-3xl shadow-2xl overflow-hidden border border-slate-200/80">
+            <!-- Left Brand & Excel Context Panel -->
+            <div class="lg:col-span-6 bg-gradient-to-br from-indigo-600 via-indigo-700 to-violet-800 text-white p-7 sm:p-9 flex flex-col justify-between">
+              <div>
+                <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 backdrop-blur-sm text-xs font-semibold tracking-wide mb-5">
+                  <span class="w-2 h-2 rounded-full bg-emerald-300 animate-pulse"></span>
+                  StockFlow QR Studio • Excel Synced
+                </div>
+                <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
+                  Fast QR Scanner &amp; Stock Tracking Tool
+                </h1>
+                <p class="mt-3 text-indigo-100 text-sm leading-relaxed">
+                  Aapki <span class="font-semibold text-white">05 - Only Stock Tracking Sheet.xlsx</span> ke 46 MASTER SKUs, SALE, Return Dress, PURCHASE, aur IN &amp; OUT matrix ko bina mouse/keyboard jump ke fast scan aur edit karein.
+                </p>
+
+                <div class="mt-6 grid grid-cols-2 gap-3">
+                  <div class="bg-white/10 rounded-2xl p-3.5 border border-white/10">
+                    <div class="text-xs text-indigo-200">MASTER SKUs</div>
+                    <div class="text-2xl font-bold tabular-nums mt-0.5">${metrics.length} SKUs</div>
+                    <div class="text-[11px] text-indigo-200/90 mt-0.5">DN-06..DN-NP • XS..4XL</div>
+                  </div>
+                  <div class="bg-white/10 rounded-2xl p-3.5 border border-white/10">
+                    <div class="text-xs text-indigo-200">Live Stock Pool</div>
+                    <div class="text-2xl font-bold tabular-nums mt-0.5">${totalAvail} pcs</div>
+                    <div class="text-[11px] text-indigo-200/90 mt-0.5">P − S + R Auto Formula</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="mt-8 pt-5 border-t border-white/15 text-xs text-indigo-100/90 space-y-1.5">
+                <div class="flex items-center gap-2">
+                  <span class="font-bold text-emerald-300">✓</span>
+                  <span>Strict MASTER SKU validation &amp; auto-jump to Tracking ID</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="font-bold text-emerald-300">✓</span>
+                  <span>Mobile camera QR/barcode scan + Fake RTO (QTY = 0) toggle</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="font-bold text-emerald-300">✓</span>
+                  <span>Persistent local storage + JSON/CSV backup &amp; Excel-style editing</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Login Form Panel -->
+            <div class="lg:col-span-6 p-7 sm:p-9 flex flex-col justify-center">
+              <div class="mb-6">
+                <h2 class="text-xl font-bold text-slate-900">Operator Login</h2>
+                <p class="text-sm text-slate-500 mt-1">
+                  Apni session ID ya quick demo operator se login karein.
+                </p>
+              </div>
+
+              <!-- Quick One-Tap Operator Presets -->
+              <div class="mb-5">
+                <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+                  Quick Floor Login (1-Tap)
+                </label>
+                <div class="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onclick="loginOperator('Azaz (Packing Lead)', 'azaz@stockflow.local', 'Packing & Scanner')"
+                    class="flex items-center justify-between px-3.5 py-2.5 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/50 transition text-left group"
+                  >
+                    <div>
+                      <div class="text-sm font-semibold text-slate-800 group-hover:text-indigo-700">Azaz</div>
+                      <div class="text-[11px] text-slate-500">Sale &amp; Return Desk</div>
+                    </div>
+                    <span class="text-xs font-semibold text-indigo-600">Enter →</span>
+                  </button>
+                  <button
+                    type="button"
+                    onclick="loginOperator('Sama (Dispatch & QC)', 'sama@stockflow.local', 'Dispatch & Returns')"
+                    class="flex items-center justify-between px-3.5 py-2.5 rounded-xl border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50/50 transition text-left group"
+                  >
+                    <div>
+                      <div class="text-sm font-semibold text-slate-800 group-hover:text-indigo-700">Sama</div>
+                      <div class="text-[11px] text-slate-500">Dispatch &amp; RTO</div>
+                    </div>
+                    <span class="text-xs font-semibold text-indigo-600">Enter →</span>
+                  </button>
+                </div>
+              </div>
+
+              <form
+                onsubmit="event.preventDefault(); loginOperator(document.getElementById('login-name').value, document.getElementById('login-email').value, 'Operator (' + (document.getElementById('login-pin').value || '0000') + ')');"
+                class="space-y-4"
+              >
+                <div>
+                  <label for="login-name" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Operator Name
+                  </label>
+                  <input
+                    id="login-name"
+                    type="text"
+                    required
+                    value="${escapeHtml(state.user.name)}"
+                    placeholder="e.g., Azaz / Warehouse Manager"
+                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-sm"
+                  />
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label for="login-email" class="block text-xs font-semibold text-slate-700 mb-1">
+                      Login ID / Email
+                    </label>
+                    <input
+                      id="login-email"
+                      type="text"
+                      required
+                      value="${escapeHtml(state.user.email)}"
+                      placeholder="name@company.com"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="login-pin" class="block text-xs font-semibold text-slate-700 mb-1">
+                      Access PIN
+                    </label>
+                    <input
+                      id="login-pin"
+                      type="password"
+                      maxlength="8"
+                      value="1234"
+                      placeholder="4-digit PIN"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-sm font-mono"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  class="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 transition"
+                >
+                  Login &amp; Open Scanner Workspace
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderSkuBannerHtml() {
+      const fb = state.scanForm.feedback;
+      const trimmed = (state.scanForm.skuInput || '').trim().toUpperCase();
+
+      if (!trimmed) {
+        return `
+          <div class="flex items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-slate-100 border border-slate-200 text-xs text-slate-600">
+            <span><strong>MASTER Rule:</strong> Sirf valid SKU (jaise <code class="font-mono font-semibold text-slate-800">DN-06-S</code>, <code class="font-mono font-semibold text-slate-800">DN-NP-M</code>) hi accept hogi.</span>
+            <span class="hidden sm:inline font-mono text-[11px] text-slate-500">46 SKUs Active</span>
+          </div>
+        `;
+      }
+
+      if (!fb) return '';
+
+      if (fb.type === 'success') {
+        return `
+          <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900">
+            <div class="flex items-center gap-2">
+              <span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-600 text-white text-xs font-bold">✓</span>
+              <div>
+                <div class="text-xs sm:text-sm font-bold">${escapeHtml(fb.title)}</div>
+                <div class="text-[11px] sm:text-xs text-emerald-700 tabular-nums">${escapeHtml(fb.detail)}</div>
+              </div>
+            </div>
+            <span class="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800">MASTER OK</span>
+          </div>
+        `;
+      }
+
+      if (fb.type === 'error') {
+        return `
+          <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-900">
+            <div class="flex items-center gap-2">
+              <span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-rose-600 text-white text-xs font-bold">✕</span>
+              <div>
+                <div class="text-xs sm:text-sm font-bold">${escapeHtml(fb.title)}</div>
+                <div class="text-[11px] sm:text-xs text-rose-700">${escapeHtml(fb.detail)}</div>
+              </div>
+            </div>
+            <span class="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-rose-100 text-rose-800">BLOCKED</span>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900">
+          <div class="text-xs">
+            <span class="font-bold">${escapeHtml(fb.title)}:</span> ${escapeHtml(fb.detail)}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderDuplicateWarningHtml() {
+      const dupes = state.scanForm.duplicateWarning;
+      if (!dupes || dupes.length === 0) return '';
+      const first = dupes[0];
+      return `
+        <div class="mt-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs flex items-start justify-between gap-2">
+          <div>
+            <span class="font-bold">⚠ Duplicate Tracking Alert:</span> Yeh Tracking ID pehle
+            <span class="font-semibold">${escapeHtml(first.sheet)}</span> (${escapeHtml(first.date)}, SKU: <span class="font-mono">${escapeHtml(first.skuId)}</span>) mein mil chuki hai.
+          </div>
+          <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-950 shrink-0">${dupes.length}x</span>
+        </div>
+      `;
+    }
+
+    function renderScannerWorkspace() {
+      const form = state.scanForm;
+      const mode = state.scannerMode;
+      const metrics = computeMasterMetrics();
+      const matchedSku = findMasterSku(form.skuInput);
+
+      const modeConfig = {
+        SALE: {
+          label: 'SALE Dispatch Scan',
+          badge: 'Auto-Jump: SKU → Tracking → Auto-Save',
+          accent: 'indigo',
+          submitText: form.continuousAutoSave ? 'Save & Next SKU (Enter)' : 'Save SALE Entry',
+        },
+        RETURN: {
+          label: 'Return / RTO / Cancel',
+          badge: 'Auto-Jump: SKU → Tracking → Save',
+          accent: 'amber',
+          submitText: form.isFakeRto ? 'Save Fake RTO (QTY = 0)' : 'Save Return Entry',
+        },
+        PURCHASE: {
+          label: 'PURCHASE Stock Inward',
+          badge: 'Auto-Jump: SKU → QTY → Save',
+          accent: 'emerald',
+          submitText: 'Save PURCHASE Entry',
+        },
+      }[mode];
+
+      return `
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+          <!-- Left / Primary Fast Scanner Console -->
+          <div class="xl:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <!-- Mode Switcher Bar -->
+            <div class="p-4 sm:p-5 bg-slate-50/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div class="inline-flex p-1 rounded-xl bg-slate-200/80">
+                <button
+                  type="button"
+                  onclick="state.scannerMode = 'SALE'; state.scanForm.isFakeRto = false; state.scanForm.qty = 1; render(); focusInput('scan-sku-input', false);"
+                  class="px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition ${
+                    mode === 'SALE'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }"
+                >
+                  1. SALE
+                </button>
+                <button
+                  type="button"
+                  onclick="state.scannerMode = 'RETURN'; state.scanForm.qty = state.scanForm.isFakeRto ? 0 : 1; render(); focusInput('scan-sku-input', false);"
+                  class="px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition ${
+                    mode === 'RETURN'
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }"
+                >
+                  2. Return Dress
+                </button>
+                <button
+                  type="button"
+                  onclick="state.scannerMode = 'PURCHASE'; state.scanForm.isFakeRto = false; state.scanForm.qty = 1; render(); focusInput('scan-sku-input', false);"
+                  class="px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition ${
+                    mode === 'PURCHASE'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }"
+                >
+                  3. PURCHASE
+                </button>
+              </div>
+
+              <span class="text-xs font-medium px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                ${escapeHtml(modeConfig.badge)}
+              </span>
+            </div>
+
+            <!-- Scanner Automation Toggles -->
+            <div class="px-4 sm:px-5 py-3 bg-indigo-50/40 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <label class="inline-flex items-center gap-2 cursor-pointer select-none font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  ${form.autoJump ? 'checked' : ''}
+                  onchange="state.scanForm.autoJump = this.checked; persistState();"
+                  class="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>Auto-Jump next field on SKU match</span>
+              </label>
+
+              ${
+                mode === 'SALE'
+                  ? `
+                <label class="inline-flex items-center gap-2 cursor-pointer select-none font-medium text-slate-700">
+                  <input
+                    type="checkbox"
+                    ${form.continuousAutoSave ? 'checked' : ''}
+                    onchange="state.scanForm.continuousAutoSave = this.checked; persistState();"
+                    class="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>Continuous Auto-Save on Tracking Enter</span>
+                </label>
+              `
+                  : ''
+              }
+            </div>
+
+            <!-- Fast Entry Form -->
+            <form onsubmit="submitScanEntry(event)" class="p-4 sm:p-6 space-y-4">
+              <!-- Date & Quick SKU Picker -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label for="scan-date-input" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Date (YYYY-MM-DD)
+                  </label>
+                  <input
+                    id="scan-date-input"
+                    type="date"
+                    value="${escapeHtml(form.date)}"
+                    onchange="state.scanForm.date = this.value; persistState();"
+                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label for="quick-master-select" class="block text-xs font-semibold text-slate-700 mb-1">
+                    MASTER SKU Dropdown (Optional)
+                  </label>
+                  <select
+                    id="quick-master-select"
+                    onchange="if(this.value){ handleSkuChange(this.value, true); render(); if(state.scannerMode==='PURCHASE') focusInput('scan-qty-input', true); else focusInput('scan-tracking-input', true); }"
+                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-sm font-mono bg-white"
+                  >
+                    <option value="">-- Select from 46 MASTER SKUs --</option>
+                    ${metrics
+                      .map(
+                        (m) =>
+                          `<option value="${escapeHtml(m.skuId)}" ${
+                            matchedSku && matchedSku.skuId === m.skuId ? 'selected' : ''
+                          }>${escapeHtml(m.skuId)} (Avail: ${m.available})</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+              </div>
+
+              <!-- Step 1: SKU ID Input + Camera Button -->
+              <div>
+                <div class="flex items-center justify-between mb-1">
+                  <label for="scan-sku-input" class="text-xs font-bold uppercase tracking-wider text-slate-700">
+                    Step 1: Scan / Type SKU ID
+                  </label>
+                  <span class="text-[11px] text-slate-500">Press Enter / Tab to jump</span>
+                </div>
+                <div class="flex gap-2">
+                  <input
+                    id="scan-sku-input"
+                    type="text"
+                    autocomplete="off"
+                    autocapitalize="characters"
+                    spellcheck="false"
+                    value="${escapeHtml(form.skuInput)}"
+                    placeholder="Scan QR or type e.g. DN-06-S"
+                    oninput="handleSkuChange(this.value, false);"
+                    onkeydown="if(event.key === 'Enter' || event.key === 'Tab'){ const ok = Boolean(findMasterSku(this.value)); handleSkuChange(this.value, true); if(ok){ event.preventDefault(); if(state.scannerMode==='PURCHASE') focusInput('scan-qty-input', true); else focusInput('scan-tracking-input', true); } }"
+                    class="flex-1 px-4 py-3 rounded-xl border-2 ${
+                      matchedSku
+                        ? 'border-emerald-500 bg-emerald-50/30'
+                        : form.feedback && form.feedback.type === 'error'
+                        ? 'border-rose-400 bg-rose-50/30'
+                        : 'border-slate-300 focus:border-indigo-600'
+                    } focus:ring-2 focus:ring-indigo-600/20 outline-none text-base font-mono font-bold tracking-wide uppercase"
+                  />
+                  <button
+                    type="button"
+                    onclick="openCameraScanner('sku')"
+                    title="Scan SKU with Camera"
+                    class="px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs sm:text-sm flex items-center gap-1.5 shrink-0 transition"
+                  >
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
+                    </svg>
+                    <span>Cam SKU</span>
+                  </button>
+                </div>
+
+                <!-- Live MASTER Validation Banner -->
+                <div id="sku-validation-banner" class="mt-2">
+                  ${renderSkuBannerHtml()}
+                </div>
+              </div>
+
+              <!-- Step 2: Mode-Specific Fields -->
+              ${
+                mode === 'SALE'
+                  ? `
+                <div class="grid grid-cols-1 sm:grid-cols-12 gap-3.5 pt-1">
+                  <div class="sm:col-span-7">
+                    <label for="scan-tracking-input" class="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1">
+                      Step 2: TRACKING ID (Auto-Focused)
+                    </label>
+                    <div class="flex gap-2">
+                      <input
+                        id="scan-tracking-input"
+                        type="text"
+                        autocomplete="off"
+                        autocapitalize="characters"
+                        spellcheck="false"
+                        value="${escapeHtml(form.trackingInput)}"
+                        placeholder="Scan or enter Tracking ID (e.g. VL0085...)"
+                        oninput="handleTrackingChange(this.value);"
+                        onkeydown="if(event.key === 'Enter'){ handleTrackingChange(this.value); if(state.scanForm.continuousAutoSave){ event.preventDefault(); submitScanEntry(event); } }"
+                        class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-sm font-mono font-semibold uppercase"
+                      />
+                      <button
+                        type="button"
+                        onclick="openCameraScanner('tracking')"
+                        title="Scan Tracking ID with Camera"
+                        class="px-3 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold shrink-0"
+                      >
+                        Cam
+                      </button>
+                    </div>
+                    <div id="tracking-duplicate-warning">${renderDuplicateWarningHtml()}</div>
+                  </div>
+
+                  <div class="sm:col-span-2">
+                    <label for="scan-qty-input" class="block text-xs font-semibold text-slate-700 mb-1">
+                      QTY.
+                    </label>
+                    <input
+                      id="scan-qty-input"
+                      type="number"
+                      min="1"
+                      value="${escapeHtml(form.qty)}"
+                      oninput="state.scanForm.qty = Math.max(1, parseInt(this.value, 10) || 1);"
+                      class="w-full px-3 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-sm font-mono tabular-nums text-center font-semibold"
+                    />
+                  </div>
+
+                  <div class="sm:col-span-3">
+                    <label for="scan-packed-by" class="block text-xs font-semibold text-slate-700 mb-1">
+                      PACKED BY
+                    </label>
+                    <select
+                      id="scan-packed-by"
+                      onchange="state.scanForm.packedBy = this.value; persistState();"
+                      class="w-full px-3 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-sm bg-white font-medium"
+                    >
+                      ${PACKED_BY_OPTIONS.map(
+                        (p) => `<option value="${escapeHtml(p)}" ${form.packedBy === p ? 'selected' : ''}>${escapeHtml(p)}</option>`
+                      ).join('')}
+                    </select>
+                  </div>
+                </div>
+              `
+                  : ''
+              }
+
+              ${
+                mode === 'RETURN'
+                  ? `
+                <div class="space-y-3.5 pt-1">
+                  <div class="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                    <div class="sm:col-span-7">
+                      <label for="scan-tracking-input" class="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1">
+                        Step 2: TRACKING ID
+                      </label>
+                      <div class="flex gap-2">
+                        <input
+                          id="scan-tracking-input"
+                          type="text"
+                          autocomplete="off"
+                          autocapitalize="characters"
+                          spellcheck="false"
+                          value="${escapeHtml(form.trackingInput)}"
+                          placeholder="Scan Return / RTO Tracking ID"
+                          oninput="handleTrackingChange(this.value);"
+                          class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20 outline-none text-sm font-mono font-semibold uppercase"
+                        />
+                        <button
+                          type="button"
+                          onclick="openCameraScanner('tracking')"
+                          class="px-3 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold shrink-0"
+                        >
+                          Cam
+                        </button>
+                      </div>
+                      <div id="tracking-duplicate-warning">${renderDuplicateWarningHtml()}</div>
+                    </div>
+
+                    <div class="sm:col-span-2">
+                      <label for="scan-qty-input" class="block text-xs font-semibold text-slate-700 mb-1">
+                        QTY.
+                      </label>
+                      <input
+                        id="scan-qty-input"
+                        type="number"
+                        min="0"
+                        value="${escapeHtml(form.qty)}"
+                        oninput="state.scanForm.qty = Math.max(0, parseInt(this.value, 10) || 0);"
+                        class="w-full px-3 py-2.5 rounded-xl border border-slate-300 focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20 outline-none text-sm font-mono tabular-nums text-center font-semibold"
+                      />
+                    </div>
+
+                    <div class="sm:col-span-3">
+                      <label for="scan-taken-by" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Taken By
+                      </label>
+                      <input
+                        id="scan-taken-by"
+                        type="text"
+                        value="${escapeHtml(form.takenBy)}"
+                        oninput="state.scanForm.takenBy = this.value;"
+                        placeholder="Azaz / Sama"
+                        class="w-full px-3 py-2.5 rounded-xl border border-slate-300 focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20 outline-none text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <!-- ORDER ID / Status / Courier Quick Chips -->
+                  <div>
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                      <label for="scan-order-tag" class="text-xs font-semibold text-slate-700">
+                        ORDER ID / Status / Courier / Name Tag
+                      </label>
+                      <label class="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          ${form.isFakeRto ? 'checked' : ''}
+                          onchange="toggleFakeRto(this.checked);"
+                          class="w-3.5 h-3.5 rounded text-rose-600 focus:ring-rose-500"
+                        />
+                        <span>Fake RTO (Auto QTY = 0)</span>
+                      </label>
+                    </div>
+                    <input
+                      id="scan-order-tag"
+                      type="text"
+                      value="${escapeHtml(form.orderIdTag)}"
+                      oninput="state.scanForm.orderIdTag = this.value;"
+                      placeholder="RTO, Customer Return, Cancelled, Valmo, Shifa, Juned..."
+                      class="w-full px-3.5 py-2 rounded-xl border border-slate-300 focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20 outline-none text-sm"
+                    />
+                    <div class="mt-2 flex flex-wrap gap-1.5">
+                      ${RETURN_TAG_CHIPS.map(
+                        (chip) => `
+                        <button
+                          type="button"
+                          onclick="state.scanForm.orderIdTag = '${escapeHtml(chip)}'; render();"
+                          class="px-2.5 py-1 rounded-lg text-xs font-medium border transition ${
+                            form.orderIdTag === chip
+                              ? 'bg-amber-600 text-white border-amber-600'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-amber-400'
+                          }"
+                        >
+                          ${escapeHtml(chip)}
+                        </button>
+                      `
+                      ).join('')}
+                    </div>
+                  </div>
+                </div>
+              `
+                  : ''
+              }
+
+              ${
+                mode === 'PURCHASE'
+                  ? `
+                <div class="grid grid-cols-1 sm:grid-cols-12 gap-3.5 pt-1">
+                  <div class="sm:col-span-4">
+                    <label for="scan-qty-input" class="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1">
+                      Step 2: QTY. (Stock In)
+                    </label>
+                    <input
+                      id="scan-qty-input"
+                      type="number"
+                      min="1"
+                      value="${escapeHtml(form.qty)}"
+                      oninput="state.scanForm.qty = Math.max(1, parseInt(this.value, 10) || 1);"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 outline-none text-sm font-mono tabular-nums font-bold"
+                    />
+                  </div>
+                  <div class="sm:col-span-8">
+                    <label for="scan-purchase-note" class="block text-xs font-semibold text-slate-700 mb-1">
+                      Batch / Supplier / Lot Note
+                    </label>
+                    <input
+                      id="scan-purchase-note"
+                      type="text"
+                      value="${escapeHtml(form.purchaseNote)}"
+                      oninput="state.scanForm.purchaseNote = this.value;"
+                      placeholder="e.g., Stitching Lot 3 / Karigar inward"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 outline-none text-sm"
+                    />
+                  </div>
+                </div>
+              `
+                  : ''
+              }
+
+              <!-- Submit & Clear Actions -->
+              <div class="pt-2 flex flex-wrap items-center gap-3">
+                <button
+                  type="submit"
+                  class="flex-1 min-w-[200px] py-3 px-5 rounded-xl text-white font-bold text-sm shadow-lg transition active:scale-[0.99] ${
+                    mode === 'SALE'
+                      ? 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-600/20'
+                      : mode === 'RETURN'
+                      ? 'bg-amber-600 hover:bg-amber-700 shadow-amber-600/20'
+                      : 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-600/20'
+                  }"
+                >
+                  ${escapeHtml(modeConfig.submitText)}
+                </button>
+                <button
+                  type="button"
+                  onclick="state.scanForm.skuInput = ''; state.scanForm.trackingInput = ''; state.scanForm.feedback = null; state.scanForm.duplicateWarning = null; render(); focusInput('scan-sku-input', false);"
+                  class="px-4 py-3 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold text-sm transition"
+                >
+                  Clear
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Right Live Activity & Quick Stock Peek -->
+          <div class="xl:col-span-5 space-y-5">
+            <!-- Recent Live Entries Card -->
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5">
+              <div class="flex items-center justify-between mb-3">
+                <div>
+                  <h3 class="text-sm font-bold text-slate-900">Recent Scanned &amp; Saved Entries</h3>
+                  <p class="text-xs text-slate-500">Click any tab below to view or inline-edit all rows</p>
+                </div>
+                <button
+                  type="button"
+                  onclick="state.activeView = '${mode === 'RETURN' ? 'Return Dress' : mode === 'PURCHASE' ? 'PURCHASE' : 'SALE'}'; render();"
+                  class="text-xs font-semibold text-indigo-600 hover:text-indigo-800"
+                >
+                  Open Full Sheet →
+                </button>
+              </div>
+
+              <div class="space-y-2.5 max-h-[340px] overflow-y-auto pr-1 excel-scroll">
+                ${renderRecentFeedItems()}
+              </div>
+            </div>
+
+            <!-- Top / Low Stock Snapshot Card -->
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5">
+              <div class="flex items-center justify-between mb-3">
+                <div>
+                  <h3 class="text-sm font-bold text-slate-900">Design Stock Snapshot</h3>
+                  <p class="text-xs text-slate-500">Formula: PURCHASE − SALE + RETURN</p>
+                </div>
+                <button
+                  type="button"
+                  onclick="state.activeView = 'IN & OUT'; render();"
+                  class="text-xs font-semibold text-indigo-600 hover:text-indigo-800"
+                >
+                  IN &amp; OUT Matrix →
+                </button>
+              </div>
+              <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                ${DESIGNS_ORDER.map((design) => {
+                  const designSkus = metrics.filter((m) => m.design === design);
+                  const availSum = designSkus.reduce((s, x) => s + x.available, 0);
+                  return `
+                    <button
+                      type="button"
+                      onclick="state.filters.design = '${design}'; state.activeView = 'MASTER'; render();"
+                      class="p-2.5 rounded-xl border border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/40 text-left transition"
+                    >
+                      <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold font-mono text-slate-800">${design}</span>
+                        <span class="text-[10px] text-slate-400">${designSkus.length} sizes</span>
+                      </div>
+                      <div class="mt-1 text-base font-extrabold tabular-nums ${
+                        availSum <= 0 ? 'text-rose-600' : 'text-indigo-700'
+                      }">
+                        ${availSum} <span class="text-[11px] font-medium text-slate-500">pcs</span>
+                      </div>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderRecentFeedItems() {
+      const combined = [
+        ...state.data.saleRows.slice(0, 6).map((r) => ({
+          kind: 'SALE',
+          date: r.date,
+          skuId: r.skuId,
+          badgeClass: 'bg-indigo-100 text-indigo-800',
+          primary: r.trackingId,
+          secondary: `QTY ${r.qty} • By ${r.packedBy}`,
+          rowId: r.id,
+        })),
+        ...state.data.returnRows.slice(0, 5).map((r) => ({
+          kind: r.isFakeRto ? 'FAKE RTO' : 'RETURN',
+          date: r.date,
+          skuId: r.skuId,
+          badgeClass: r.isFakeRto ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800',
+          primary: `${r.trackingId} (${r.orderIdTag || 'Tag'})`,
+          secondary: `QTY ${r.qty} • ${r.takenBy}`,
+          rowId: r.id,
+        })),
+        ...state.data.purchaseRows.slice(0, 4).map((r) => ({
+          kind: 'PURCHASE',
+          date: r.date,
+          skuId: r.skuId,
+          badgeClass: 'bg-emerald-100 text-emerald-800',
+          primary: `+${r.qty} pcs Inward`,
+          secondary: r.note || 'Batch',
+          rowId: r.id,
+        })),
+      ].sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 8);
+
+      if (combined.length === 0) {
+        return `<div class="text-xs text-slate-500 py-6 text-center">No entries yet. Start scanning on the left!</div>`;
+      }
+
+      return combined
+        .map(
+          (item) => `
+          <div class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 text-xs">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <span class="px-2 py-0.5 rounded-md font-bold text-[10px] ${item.badgeClass}">${escapeHtml(item.kind)}</span>
+                <span class="font-mono font-bold text-slate-900">${escapeHtml(item.skuId)}</span>
+                <span class="text-slate-400 tabular-nums">• ${escapeHtml(item.date)}</span>
+              </div>
+              <div class="mt-1 font-mono text-[11px] text-slate-700 truncate">${escapeHtml(item.primary)}</div>
+              <div class="text-[11px] text-slate-500 truncate">${escapeHtml(item.secondary)}</div>
+            </div>
+            <button
+              type="button"
+              onclick="openEditModal('${item.kind === 'FAKE RTO' ? 'RETURN' : item.kind}', '${item.rowId}')"
+              class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-indigo-400 text-slate-700 font-semibold text-[11px] shrink-0"
+            >
+              Edit
+            </button>
+          </div>
+        `
+        )
+        .join('');
+    }
+
+    /**
+     * Renders filter toolbar shared across Excel-like tables.
+     */
+    function renderTableFilterBar(showPersonFilter = false) {
+      const f = state.filters;
+      return `
+        <div class="p-3.5 sm:p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-2.5">
+          <div class="flex-1 min-w-[200px]">
+            <input
+              type="text"
+              value="${escapeHtml(f.search)}"
+              oninput="state.filters.search = this.value; render();"
+              placeholder="Search SKU, Tracking ID, Tag, Name..."
+              class="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/20 outline-none text-xs sm:text-sm"
+            />
+          </div>
+          <select
+            onchange="state.filters.design = this.value; render();"
+            class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-medium"
+          >
+            <option value="ALL" ${f.design === 'ALL' ? 'selected' : ''}>All Designs</option>
+            ${DESIGNS_ORDER.map((d) => `<option value="${d}" ${f.design === d ? 'selected' : ''}>${d}</option>`).join('')}
+          </select>
+          <select
+            onchange="state.filters.size = this.value; render();"
+            class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-medium"
+          >
+            <option value="ALL" ${f.size === 'ALL' ? 'selected' : ''}>All Sizes</option>
+            ${SIZES_ORDER.map((s) => `<option value="${s}" ${f.size === s ? 'selected' : ''}>${s}</option>`).join('')}
+          </select>
+          ${
+            showPersonFilter
+              ? `
+            <input
+              type="text"
+              value="${escapeHtml(f.person === 'ALL' ? '' : f.person)}"
+              oninput="state.filters.person = this.value.trim() ? this.value : 'ALL'; render();"
+              placeholder="Filter Person / Tag..."
+              class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm w-36"
+            />
+          `
+              : ''
+          }
+          <button
+            type="button"
+            onclick="state.filters.search = ''; state.filters.design = 'ALL'; state.filters.size = 'ALL'; state.filters.person = 'ALL'; render();"
+            class="px-3 py-2 rounded-xl border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-600"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            onclick="exportSheetToCsv('${escapeHtml(state.activeView)}')"
+            class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm"
+          >
+            Export CSV
+          </button>
+        </div>
+      `;
+    }
+
+    function matchesCommonFilters(skuId, extraText = '') {
+      const f = state.filters;
+      const parts = parseSkuParts(skuId);
+      if (f.design !== 'ALL' && (!parts || parts.design !== f.design)) return false;
+      if (f.size !== 'ALL' && (!parts || parts.size !== f.size)) return false;
+      if (f.person !== 'ALL' && !extraText.toLowerCase().includes(f.person.toLowerCase())) return false;
+      if (f.search.trim()) {
+        const q = f.search.trim().toLowerCase();
+        const hay = `${skuId} ${extraText}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }
+
+    function renderSaleSheetView() {
+      const rows = state.data.saleRows.filter((r) =>
+        matchesCommonFilters(r.skuId, `${r.date} ${r.trackingId} ${r.packedBy}`)
+      );
+      const totalQty = rows.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-base sm:text-lg font-bold text-slate-900">SALE Sheet</h2>
+              <p class="text-xs text-slate-500">Columns: Date, SKU ID, TRACKING ID, QTY., PACKED BY • Click Edit to modify any row</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-800 text-xs font-bold tabular-nums">
+                ${rows.length} rows • ${totalQty} pcs
+              </span>
+              <button
+                type="button"
+                onclick="state.scannerMode = 'SALE'; state.activeView = 'scanner'; render(); focusInput('scan-sku-input', false);"
+                class="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold"
+              >
+                + Fast Scan Sale
+              </button>
+            </div>
+          </div>
+
+          ${renderTableFilterBar(true)}
+
+          <div class="overflow-x-auto excel-scroll">
+            <table class="w-full text-left border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr class="bg-slate-100/90 text-slate-700 border-b border-slate-200 font-semibold">
+                  <th class="py-2.5 px-3.5">Date</th>
+                  <th class="py-2.5 px-3.5">SKU ID</th>
+                  <th class="py-2.5 px-3.5">TRACKING ID</th>
+                  <th class="py-2.5 px-3.5 text-right">QTY.</th>
+                  <th class="py-2.5 px-3.5">PACKED BY</th>
+                  <th class="py-2.5 px-3.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${
+                  rows.length === 0
+                    ? `<tr><td colspan="6" class="py-8 text-center text-slate-500">No SALE rows match current filter.</td></tr>`
+                    : rows
+                        .map(
+                          (r) => `
+                        <tr class="hover:bg-indigo-50/30 transition">
+                          <td class="py-2.5 px-3.5 font-mono text-xs tabular-nums text-slate-600">${escapeHtml(r.date)}</td>
+                          <td class="py-2.5 px-3.5 font-mono font-bold text-slate-900">${escapeHtml(r.skuId)}</td>
+                          <td class="py-2.5 px-3.5 font-mono text-xs text-slate-800">${escapeHtml(r.trackingId)}</td>
+                          <td class="py-2.5 px-3.5 text-right font-mono font-bold tabular-nums text-indigo-700">${escapeHtml(r.qty)}</td>
+                          <td class="py-2.5 px-3.5"><span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-xs font-medium">${escapeHtml(r.packedBy)}</span></td>
+                          <td class="py-2.5 px-3.5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onclick="openEditModal('SALE', '${r.id}')"
+                              class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-800 text-xs font-semibold mr-1"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onclick="openConfirmModal('Delete SALE Row', 'Delete SALE entry for ${escapeHtml(r.skuId)} (${escapeHtml(r.trackingId)})?', 'Delete', () => deleteRowById('SALE', '${r.id}'))"
+                              class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold"
+                            >
+                              Delete
+                            </button>
+                          </td>
+                        </tr>
+                      `
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderReturnSheetView() {
+      const rows = state.data.returnRows.filter((r) =>
+        matchesCommonFilters(r.skuId, `${r.date} ${r.trackingId} ${r.orderIdTag || ''} ${r.takenBy || ''}`)
+      );
+      const totalQty = rows.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+      const fakeCount = rows.filter((r) => r.isFakeRto || Number(r.qty) === 0).length;
+
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-base sm:text-lg font-bold text-slate-900">Return Dress Sheet</h2>
+              <p class="text-xs text-slate-500">Columns: Date, SKU ID, TRACKING ID, ORDER ID / Tag, QTY., Taken By (Fake RTO highlighted)</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 text-xs font-bold tabular-nums">
+                ${rows.length} rows • +${totalQty} pcs returned
+              </span>
+              <span class="px-3 py-1.5 rounded-xl bg-rose-50 text-rose-800 text-xs font-bold tabular-nums">
+                ${fakeCount} Fake/Zero-Qty
+              </span>
+              <button
+                type="button"
+                onclick="state.scannerMode = 'RETURN'; state.activeView = 'scanner'; render(); focusInput('scan-sku-input', false);"
+                class="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold"
+              >
+                + Fast Scan Return
+              </button>
+            </div>
+          </div>
+
+          ${renderTableFilterBar(true)}
+
+          <div class="overflow-x-auto excel-scroll">
+            <table class="w-full text-left border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr class="bg-slate-100/90 text-slate-700 border-b border-slate-200 font-semibold">
+                  <th class="py-2.5 px-3.5">Date</th>
+                  <th class="py-2.5 px-3.5">SKU ID</th>
+                  <th class="py-2.5 px-3.5">TRACKING ID</th>
+                  <th class="py-2.5 px-3.5">ORDER ID / Tag</th>
+                  <th class="py-2.5 px-3.5 text-right">QTY.</th>
+                  <th class="py-2.5 px-3.5">Taken By</th>
+                  <th class="py-2.5 px-3.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${
+                  rows.length === 0
+                    ? `<tr><td colspan="7" class="py-8 text-center text-slate-500">No Return Dress rows match current filter.</td></tr>`
+                    : rows
+                        .map((r) => {
+                          const isFake = Boolean(r.isFakeRto) || Number(r.qty) === 0;
+                          return `
+                        <tr class="${isFake ? 'bg-rose-50/50' : 'hover:bg-amber-50/30'} transition">
+                          <td class="py-2.5 px-3.5 font-mono text-xs tabular-nums text-slate-600">${escapeHtml(r.date)}</td>
+                          <td class="py-2.5 px-3.5 font-mono font-bold text-slate-900">${escapeHtml(r.skuId)}</td>
+                          <td class="py-2.5 px-3.5 font-mono text-xs text-slate-800">${escapeHtml(r.trackingId)}</td>
+                          <td class="py-2.5 px-3.5">
+                            <span class="px-2 py-0.5 rounded-md text-xs font-semibold ${
+                              isFake ? 'bg-rose-100 text-rose-800' : 'bg-amber-100/80 text-amber-900'
+                            }">${escapeHtml(r.orderIdTag || '-')}</span>
+                          </td>
+                          <td class="py-2.5 px-3.5 text-right font-mono font-bold tabular-nums ${
+                            isFake ? 'text-rose-600' : 'text-emerald-700'
+                          }">${escapeHtml(r.qty)}</td>
+                          <td class="py-2.5 px-3.5 text-xs font-medium text-slate-700">${escapeHtml(r.takenBy || '-')}</td>
+                          <td class="py-2.5 px-3.5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onclick="openEditModal('RETURN', '${r.id}')"
+                              class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-amber-100 text-slate-700 hover:text-amber-900 text-xs font-semibold mr-1"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onclick="openConfirmModal('Delete Return Row', 'Delete Return entry for ${escapeHtml(r.skuId)} (${escapeHtml(r.trackingId)})?', 'Delete', () => deleteRowById('RETURN', '${r.id}'))"
+                              class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold"
+                            >
+                              Delete
+                            </button>
+                          </td>
+                        </tr>
+                      `;
+                        })
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderPurchaseSheetView() {
+      const rows = state.data.purchaseRows.filter((r) =>
+        matchesCommonFilters(r.skuId, `${r.date} ${r.note || ''}`)
+      );
+      const totalQty = rows.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-base sm:text-lg font-bold text-slate-900">PURCHASE Sheet</h2>
+              <p class="text-xs text-slate-500">Columns: Date, SKU ID, QTY., Note • Stock Inward entries</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 text-xs font-bold tabular-nums">
+                ${rows.length} rows • +${totalQty} pcs
+              </span>
+              <button
+                type="button"
+                onclick="state.scannerMode = 'PURCHASE'; state.activeView = 'scanner'; render(); focusInput('scan-sku-input', false);"
+                class="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                + Fast Scan Purchase
+              </button>
+            </div>
+          </div>
+
+          ${renderTableFilterBar(false)}
+
+          <div class="overflow-x-auto excel-scroll">
+            <table class="w-full text-left border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr class="bg-slate-100/90 text-slate-700 border-b border-slate-200 font-semibold">
+                  <th class="py-2.5 px-3.5">Date</th>
+                  <th class="py-2.5 px-3.5">SKU ID</th>
+                  <th class="py-2.5 px-3.5 text-right">QTY.</th>
+                  <th class="py-2.5 px-3.5">Batch / Note</th>
+                  <th class="py-2.5 px-3.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${
+                  rows.length === 0
+                    ? `<tr><td colspan="5" class="py-8 text-center text-slate-500">No PURCHASE rows match current filter.</td></tr>`
+                    : rows
+                        .map(
+                          (r) => `
+                        <tr class="hover:bg-emerald-50/30 transition">
+                          <td class="py-2.5 px-3.5 font-mono text-xs tabular-nums text-slate-600">${escapeHtml(r.date)}</td>
+                          <td class="py-2.5 px-3.5 font-mono font-bold text-slate-900">${escapeHtml(r.skuId)}</td>
+                          <td class="py-2.5 px-3.5 text-right font-mono font-bold tabular-nums text-emerald-700">+${escapeHtml(r.qty)}</td>
+                          <td class="py-2.5 px-3.5 text-xs text-slate-600">${escapeHtml(r.note || '-')}</td>
+                          <td class="py-2.5 px-3.5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onclick="openEditModal('PURCHASE', '${r.id}')"
+                              class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-900 text-xs font-semibold mr-1"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onclick="openConfirmModal('Delete PURCHASE Row', 'Delete Purchase entry (+${escapeHtml(r.qty)} ${escapeHtml(r.skuId)})?', 'Delete', () => deleteRowById('PURCHASE', '${r.id}'))"
+                              class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold"
+                            >
+                              Delete
+                            </button>
+                          </td>
+                        </tr>
+                      `
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderMasterSheetView() {
+      const allMetrics = computeMasterMetrics();
+      const filtered = allMetrics.filter((m) =>
+        matchesCommonFilters(m.skuId, `${m.design} ${m.size}`)
+      );
+
+      const sumP = filtered.reduce((s, m) => s + m.purchase, 0);
+      const sumS = filtered.reduce((s, m) => s + m.sale, 0);
+      const sumR = filtered.reduce((s, m) => s + m.returnQty, 0);
+      const sumA = filtered.reduce((s, m) => s + m.available, 0);
+
+      return `
+        <div class="space-y-4">
+          <!-- Add New MASTER SKU Card -->
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div>
+                <h2 class="text-base sm:text-lg font-bold text-slate-900">MASTER SKU Table (${allMetrics.length} SKUs)</h2>
+                <p class="text-xs text-slate-500">
+                  Live Formula: <code class="font-mono font-semibold text-indigo-700">AVAILABLE = PURCHASE − SALE + RETURN</code>. Scanner sirf yahin ke SKUs ko valid maanta hai.
+                </p>
+              </div>
+              <span class="px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-800 text-xs font-bold tabular-nums">
+                Total Available: ${sumA} pcs
+              </span>
+            </div>
+
+            <form
+              onsubmit="event.preventDefault(); addNewMasterSku(document.getElementById('new-m-design').value, document.getElementById('new-m-size').value, document.getElementById('new-m-basep').value);"
+              class="flex flex-wrap items-end gap-2.5 pt-2 border-t border-slate-100"
+            >
+              <div>
+                <label for="new-m-design" class="block text-[11px] font-semibold text-slate-600 mb-1">Design</label>
+                <select id="new-m-design" class="px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm font-mono bg-white">
+                  ${DESIGNS_ORDER.map((d) => `<option value="${d}">${d}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label for="new-m-size" class="block text-[11px] font-semibold text-slate-600 mb-1">Size</label>
+                <select id="new-m-size" class="px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm font-mono bg-white">
+                  ${SIZES_ORDER.map((s) => `<option value="${s}">${s}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label for="new-m-basep" class="block text-[11px] font-semibold text-slate-600 mb-1">Opening Purchase</label>
+                <input id="new-m-basep" type="number" min="0" value="0" class="w-32 px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm font-mono tabular-nums" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-semibold">
+                + Add to MASTER
+              </button>
+            </form>
+          </div>
+
+          <!-- MASTER Grid -->
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            ${renderTableFilterBar(false)}
+            <div class="overflow-x-auto excel-scroll">
+              <table class="w-full text-left border-collapse text-xs sm:text-sm">
+                <thead>
+                  <tr class="bg-slate-100/90 text-slate-700 border-b border-slate-200 font-semibold">
+                    <th class="py-2.5 px-3.5">SKU ID</th>
+                    <th class="py-2.5 px-3.5">DESIGN</th>
+                    <th class="py-2.5 px-3.5">SIZE</th>
+                    <th class="py-2.5 px-3.5 text-right">PURCHASE</th>
+                    <th class="py-2.5 px-3.5 text-right">SALE</th>
+                    <th class="py-2.5 px-3.5 text-right">RETURN</th>
+                    <th class="py-2.5 px-3.5 text-right">AVAILABLE</th>
+                    <th class="py-2.5 px-3.5 text-right">Baseline</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${filtered
+                    .map(
+                      (m) => `
+                    <tr class="hover:bg-slate-50 transition">
+                      <td class="py-2 px-3.5 font-mono font-bold text-slate-900">${escapeHtml(m.skuId)}</td>
+                      <td class="py-2 px-3.5 font-mono text-xs text-slate-700">${escapeHtml(m.design)}</td>
+                      <td class="py-2 px-3.5 font-mono text-xs font-semibold text-slate-700">${escapeHtml(m.size)}</td>
+                      <td class="py-2 px-3.5 text-right font-mono tabular-nums text-emerald-700 font-semibold">${m.purchase}</td>
+                      <td class="py-2 px-3.5 text-right font-mono tabular-nums text-rose-700 font-semibold">${m.sale}</td>
+                      <td class="py-2 px-3.5 text-right font-mono tabular-nums text-amber-700 font-semibold">${m.returnQty}</td>
+                      <td class="py-2 px-3.5 text-right font-mono tabular-nums font-extrabold ${
+                        m.available < 0
+                          ? 'text-rose-600 bg-rose-50/70'
+                          : m.available === 0
+                          ? 'text-slate-400'
+                          : 'text-indigo-700 bg-indigo-50/40'
+                      }">${m.available}</td>
+                      <td class="py-2 px-3.5 text-right">
+                        <button
+                          type="button"
+                          onclick="openEditModal('MASTER', '${escapeHtml(m.skuId)}')"
+                          class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-800 text-xs font-semibold"
+                        >
+                          Edit Base
+                        </button>
+                      </td>
+                    </tr>
+                  `
+                    )
+                    .join('')}
+                </tbody>
+                <tfoot>
+                  <tr class="bg-slate-100 font-extrabold text-slate-900 border-t-2 border-slate-300 tabular-nums">
+                    <td colspan="3" class="py-2.5 px-3.5">GRAND TOTAL (${filtered.length} SKUs)</td>
+                    <td class="py-2.5 px-3.5 text-right font-mono text-emerald-800">${sumP}</td>
+                    <td class="py-2.5 px-3.5 text-right font-mono text-rose-800">${sumS}</td>
+                    <td class="py-2.5 px-3.5 text-right font-mono text-amber-800">${sumR}</td>
+                    <td class="py-2.5 px-3.5 text-right font-mono text-indigo-800">${sumA}</td>
+                    <td></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderInOutMatrixView() {
+      const metrics = computeMasterMetrics();
+      const metricKey = state.filters.matrixMetric || 'AVAILABLE';
+
+      const getCellVal = (design, size) => {
+        const found = metrics.find((m) => m.design === design && m.size === size);
+        if (!found) return null;
+        if (metricKey === 'PURCHASE') return found.purchase;
+        if (metricKey === 'SALE') return found.sale;
+        if (metricKey === 'RETURN') return found.returnQty;
+        return found.available;
+      };
+
+      const colTotals = {};
+      for (const size of SIZES_ORDER) {
+        colTotals[size] = DESIGNS_ORDER.reduce((sum, d) => {
+          const v = getCellVal(d, size);
+          return sum + (typeof v === 'number' ? v : 0);
+        }, 0);
+      }
+      const grandTotal = Object.values(colTotals).reduce((a, b) => a + b, 0);
+
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-base sm:text-lg font-bold text-slate-900">IN &amp; OUT Size-Wise Design Matrix</h2>
+              <p class="text-xs text-slate-500">
+                Excel pivot view: Designs (<code class="font-mono">DN-06..DN-NP</code>) × Sizes (<code class="font-mono">XS..4XL</code>) • Click any active cell to quick-scan that SKU
+              </p>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="inline-flex p-1 rounded-xl bg-slate-100 border border-slate-200">
+                ${['AVAILABLE', 'PURCHASE', 'SALE', 'RETURN']
+                  .map(
+                    (k) => `
+                  <button
+                    type="button"
+                    onclick="state.filters.matrixMetric = '${k}'; render();"
+                    class="px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                      metricKey === k
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }"
+                  >
+                    ${k}
+                  </button>
+                `
+                  )
+                  .join('')}
+              </div>
+              <button
+                type="button"
+                onclick="exportSheetToCsv('MASTER')"
+                class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                Export CSV
+              </button>
+            </div>
+          </div>
+
+          <div class="overflow-x-auto excel-scroll">
+            <table class="w-full text-center border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr class="bg-slate-100 text-slate-700 border-b border-slate-200 font-bold">
+                  <th class="py-3 px-3.5 text-left sticky left-0 bg-slate-100 z-10 border-r border-slate-200">DESIGN NO</th>
+                  ${SIZES_ORDER.map((s) => `<th class="py-3 px-3 font-mono">${s}</th>`).join('')}
+                  <th class="py-3 px-3.5 text-right bg-indigo-50/70 text-indigo-900">ROW TOTAL</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${DESIGNS_ORDER.map((design) => {
+                  let rowSum = 0;
+                  const cellsHtml = SIZES_ORDER.map((size) => {
+                    const val = getCellVal(design, size);
+                    if (val === null) {
+                      return `<td class="py-2.5 px-3 text-slate-300 font-mono bg-slate-50/40">—</td>`;
+                    }
+                    rowSum += val;
+                    const skuId = `${design}-${size}`;
+                    const cellStyle =
+                      val < 0
+                        ? 'bg-rose-50 text-rose-700 font-extrabold'
+                        : val === 0
+                        ? 'text-slate-400 font-medium'
+                        : 'bg-indigo-50/35 text-slate-900 font-bold hover:bg-indigo-100/70';
+
+                    return `
+                      <td class="py-2 px-2.5 font-mono tabular-nums">
+                        <button
+                          type="button"
+                          title="Scan ${skuId}"
+                          onclick="state.activeView = 'scanner'; handleSkuChange('${skuId}', true); render(); focusInput(state.scannerMode === 'PURCHASE' ? 'scan-qty-input' : 'scan-tracking-input', true);"
+                          class="w-full py-1 px-2 rounded-lg transition ${cellStyle}"
+                        >
+                          ${val}
+                        </button>
+                      </td>
+                    `;
+                  }).join('');
+
+                  return `
+                    <tr class="hover:bg-slate-50/70 transition">
+                      <td class="py-2.5 px-3.5 text-left font-mono font-bold text-slate-900 sticky left-0 bg-white z-10 border-r border-slate-200">${design}</td>
+                      ${cellsHtml}
+                      <td class="py-2.5 px-3.5 text-right font-mono font-extrabold tabular-nums bg-indigo-50/50 text-indigo-800">${rowSum}</td>
+                    </tr>
+                  `;
+                }).join('')}
+              </tbody>
+              <tfoot>
+                <tr class="bg-slate-100 font-extrabold text-slate-900 border-t-2 border-slate-300 tabular-nums">
+                  <td class="py-3 px-3.5 text-left sticky left-0 bg-slate-100 z-10 border-r border-slate-200">SIZE TOTAL</td>
+                  ${SIZES_ORDER.map(
+                    (s) => `<td class="py-3 px-3 font-mono text-indigo-900">${colTotals[s]}</td>`
+                  ).join('')}
+                  <td class="py-3 px-3.5 text-right font-mono text-indigo-950 bg-indigo-100/80">${grandTotal}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderCameraModal() {
+      const cm = state.cameraModal;
+      if (!cm.open) return '';
+
+      return `
+        <div class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div class="bg-white rounded-3xl max-w-md w-full overflow-hidden shadow-2xl border border-slate-200">
+            <div class="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+              <div>
+                <h3 class="text-sm font-bold">
+                  Camera Scanner — ${cm.targetField === 'sku' ? 'SKU ID' : 'TRACKING ID'}
+                </h3>
+                <p class="text-[11px] text-slate-300">${escapeHtml(cm.statusText)}</p>
+              </div>
+              <button
+                type="button"
+                onclick="closeCameraScanner();"
+                class="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-sm font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div class="p-5 space-y-4">
+              <!-- Live Camera Preview Box -->
+              <div class="relative rounded-2xl bg-slate-900 h-52 overflow-hidden flex items-center justify-center border border-slate-800">
+                <video
+                  id="scanner-video-preview"
+                  playsinline
+                  muted
+                  class="w-full h-full object-cover ${cm.streamActive ? '' : 'hidden'}"
+                ></video>
+                ${
+                  !cm.streamActive
+                    ? `
+                  <div class="text-center px-4 text-slate-400 text-xs">
+                    <div class="text-2xl mb-1.5">📷</div>
+                    <div>Live camera stream not active on this device/browser.</div>
+                    <div class="text-[11px] text-slate-500 mt-1">Use Instant Scan test below or enter code directly.</div>
+                  </div>
+                `
+                    : ''
+                }
+                <div class="pointer-events-none absolute inset-x-8 top-8 h-0.5 bg-rose-500 shadow-[0_0_12px_#f43f5e] scan-laser"></div>
+              </div>
+
+              <!-- Instant Test / Simulated Scan -->
+              <div class="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-2.5">
+                <div class="text-xs font-bold text-indigo-950">Instant Scan / Test Code</div>
+                <div class="flex gap-2">
+                  <input
+                    type="text"
+                    value="${escapeHtml(cm.targetField === 'sku' ? cm.simulatedSku : cm.simulatedTracking)}"
+                    oninput="if(state.cameraModal.targetField==='sku'){ state.cameraModal.simulatedSku = this.value.toUpperCase(); } else { state.cameraModal.simulatedTracking = this.value.toUpperCase(); }"
+                    class="flex-1 px-3 py-2 rounded-xl border border-indigo-300 bg-white text-xs font-mono font-bold uppercase"
+                  />
+                  <button
+                    type="button"
+                    onclick="applyScannedCode(state.cameraModal.targetField === 'sku' ? state.cameraModal.simulatedSku : state.cameraModal.simulatedTracking);"
+                    class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shrink-0"
+                  >
+                    Use Code →
+                  </button>
+                </div>
+                ${
+                  cm.targetField === 'sku'
+                    ? `
+                  <div class="flex flex-wrap gap-1.5 pt-1">
+                    ${['DN-06-S', 'DN-06-M', 'DN-39-M', 'DN-NP-M', 'INVALID-99'].map(
+                      (sample) => `
+                      <button
+                        type="button"
+                        onclick="applyScannedCode('${sample}');"
+                        class="px-2 py-1 rounded-lg bg-white border border-indigo-200 hover:border-indigo-500 text-[11px] font-mono font-semibold text-indigo-900"
+                      >
+                        ${sample}
+                      </button>
+                    `
+                    ).join('')}
+                  </div>
+                `
+                    : ''
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderEditModal() {
+      const em = state.editModal;
+      if (!em.open) return '';
+      const d = em.draft || {};
+
+      return `
+        <div class="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div class="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div class="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <h3 class="text-sm font-bold text-slate-900">Edit ${escapeHtml(em.sheetType)} Entry</h3>
+              <button
+                type="button"
+                onclick="state.editModal.open = false; render();"
+                class="w-7 h-7 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-600 font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onsubmit="saveEditModal(event)" class="p-5 space-y-3.5 text-sm">
+              ${
+                em.sheetType === 'MASTER'
+                  ? `
+                <div class="p-3 rounded-xl bg-slate-100 font-mono font-bold text-slate-900">
+                  SKU: ${escapeHtml(d.skuId)} (${escapeHtml(d.design)} • ${escapeHtml(d.size)})
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Baseline Purchase</label>
+                  <input type="number" min="0" value="${escapeHtml(d.basePurchase)}" oninput="state.editModal.draft.basePurchase = this.value;" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Baseline Sale</label>
+                  <input type="number" min="0" value="${escapeHtml(d.baseSale)}" oninput="state.editModal.draft.baseSale = this.value;" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Baseline Return</label>
+                  <input type="number" min="0" value="${escapeHtml(d.baseReturn)}" oninput="state.editModal.draft.baseReturn = this.value;" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono" />
+                </div>
+              `
+                  : `
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Date</label>
+                  <input type="date" required value="${escapeHtml(d.date)}" oninput="state.editModal.draft.date = this.value;" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">SKU ID (Must exist in MASTER)</label>
+                  <input type="text" required value="${escapeHtml(d.skuId)}" oninput="state.editModal.draft.skuId = this.value.toUpperCase();" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono font-bold uppercase" />
+                </div>
+                ${
+                  em.sheetType === 'SALE' || em.sheetType === 'RETURN'
+                    ? `
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">TRACKING ID</label>
+                    <input type="text" required value="${escapeHtml(d.trackingId)}" oninput="state.editModal.draft.trackingId = this.value.toUpperCase();" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono uppercase" />
+                  </div>
+                `
+                    : ''
+                }
+                ${
+                  em.sheetType === 'RETURN'
+                    ? `
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">ORDER ID / Tag</label>
+                    <input type="text" value="${escapeHtml(d.orderIdTag || '')}" oninput="state.editModal.draft.orderIdTag = this.value;" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
+                  </div>
+                `
+                    : ''
+                }
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">QTY.</label>
+                    <input type="number" min="${em.sheetType === 'RETURN' ? '0' : '1'}" required value="${escapeHtml(d.qty)}" oninput="state.editModal.draft.qty = this.value;" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">
+                      ${em.sheetType === 'SALE' ? 'PACKED BY' : em.sheetType === 'RETURN' ? 'Taken By' : 'Note'}
+                    </label>
+                    <input
+                      type="text"
+                      value="${escapeHtml(em.sheetType === 'SALE' ? d.packedBy : em.sheetType === 'RETURN' ? d.takenBy : d.note)}"
+                      oninput="${
+                        em.sheetType === 'SALE'
+                          ? 'state.editModal.draft.packedBy = this.value;'
+                          : em.sheetType === 'RETURN'
+                          ? 'state.editModal.draft.takenBy = this.value;'
+                          : 'state.editModal.draft.note = this.value;'
+                      }"
+                      class="w-full px-3 py-2 rounded-xl border border-slate-300"
+                    />
+                  </div>
+                </div>
+              `
+              }
+
+              <div class="pt-3 flex items-center justify-end gap-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onclick="state.editModal.open = false; render();"
+                  class="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 font-semibold text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs"
+                >
+                  Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderConfirmModal() {
+      const cm = state.confirmModal;
+      if (!cm.open) return '';
+      return `
+        <div class="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div class="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div>
+              <h3 class="text-base font-bold text-slate-900">${escapeHtml(cm.title)}</h3>
+              <p class="text-xs sm:text-sm text-slate-600 mt-1">${escapeHtml(cm.message)}</p>
+            </div>
+            <div class="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onclick="state.confirmModal.open = false; render();"
+                class="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onclick="const fn = state.confirmModal.onConfirm; state.confirmModal.open = false; if(fn) fn();"
+                class="px-4 py-2 rounded-xl ${
+                  cm.danger ? 'bg-rose-600 hover:bg-rose-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                } text-white text-xs font-semibold"
+              >
+                ${escapeHtml(cm.actionLabel)}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderSyncModal() {
+      if (!state.syncModalOpen) return '';
+      const lastSync = state.data.lastSyncAt
+        ? new Date(state.data.lastSyncAt).toLocaleString()
+        : 'Just now';
+
+      return `
+        <div class="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div class="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div class="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+              <div>
+                <h3 class="text-sm font-bold">Session Storage, Backup &amp; Excel Seed</h3>
+                <p class="text-[11px] text-slate-300">Workspace ID: ${escapeHtml(state.data.cloudWorkspaceId)} • Saved: ${escapeHtml(lastSync)}</p>
+              </div>
+              <button
+                type="button"
+                onclick="state.syncModalOpen = false; render();"
+                class="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-xs font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div class="p-5 space-y-4 text-xs sm:text-sm">
+              <div class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
+                <span class="font-bold">Local Browser Persistence Active:</span> Har scan, edit, aur delete automatically browser storage mein save hota hai taaki page reload par data loss na ho. Kisi aur phone/PC par le jaane ke liye JSON Backup ya CSV export use karein.
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onclick="exportJsonBackup();"
+                  class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs"
+                >
+                  Download JSON Backup
+                </button>
+                <label class="px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 font-semibold text-xs text-center cursor-pointer">
+                  <span>Restore JSON Backup</span>
+                  <input
+                    type="file"
+                    accept="application/json,.json"
+                    class="hidden"
+                    onchange="if(this.files[0]) handleJsonFileImport(this.files[0]);"
+                  />
+                </label>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onclick="exportSheetToCsv('ALL');"
+                  class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs"
+                >
+                  Export Full Workbook CSV
+                </button>
+                <button
+                  type="button"
+                  onclick="state.syncModalOpen = false; openConfirmModal('Reset to Excel Seed', 'Sabhi custom entries/edits hata kar original Excel sheet seed data wapas laayein?', 'Reset Seed', () => resetToExcelSeed());"
+                  class="px-4 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold text-xs"
+                >
+                  Reset to Excel Seed
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderToast() {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      if (!state.toast) {
+        container.innerHTML = '';
+        return;
+      }
+      const colorClass =
+        state.toast.type === 'success'
+          ? 'bg-emerald-900 text-emerald-50 border-emerald-700'
+          : state.toast.type === 'error'
+          ? 'bg-rose-900 text-rose-50 border-rose-700'
+          : 'bg-slate-900 text-white border-slate-700';
+
+      container.innerHTML = `
+        <div class="fixed bottom-4 right-4 z-[60] max-w-sm px-4 py-3 rounded-2xl border shadow-xl text-xs font-semibold ${colorClass}">
+          ${escapeHtml(state.toast.message)}
+        </div>
+      `;
+    }
+
+    /**
+     * Main Shell Renderer
+     */
+    function render() {
+      const root = document.getElementById('app');
+      if (!root) return;
+
+      if (!state.user.isLoggedIn) {
+        root.innerHTML = renderLoginScreen() + '<div id="toast-container"></div>';
+        renderToast();
+        return;
+      }
+
+      const metrics = computeMasterMetrics();
+      const totalStock = metrics.reduce((s, m) => s + m.available, 0);
+
+      const navItems = [
+        { id: 'scanner', label: 'Fast Scanner', icon: '⚡' },
+        { id: 'SALE', label: `SALE (${state.data.saleRows.length})`, icon: '📦' },
+        { id: 'Return Dress', label: `Return Dress (${state.data.returnRows.length})`, icon: '↩️' },
+        { id: 'PURCHASE', label: `PURCHASE (${state.data.purchaseRows.length})`, icon: '📥' },
+        { id: 'MASTER', label: `MASTER (${metrics.length})`, icon: '📋' },
+        { id: 'IN & OUT', label: 'IN & OUT Matrix', icon: '🧮' },
+      ];
+
+      let activeContentHtml = '';
+      if (state.activeView === 'scanner') activeContentHtml = renderScannerWorkspace();
+      else if (state.activeView === 'SALE') activeContentHtml = renderSaleSheetView();
+      else if (state.activeView === 'Return Dress') activeContentHtml = renderReturnSheetView();
+      else if (state.activeView === 'PURCHASE') activeContentHtml = renderPurchaseSheetView();
+      else if (state.activeView === 'MASTER') activeContentHtml = renderMasterSheetView();
+      else if (state.activeView === 'IN & OUT') activeContentHtml = renderInOutMatrixView();
+
+      root.innerHTML = `
+        <!-- Top Navigation Header -->
+        <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+          <div class="max-w-7xl mx-auto px-3 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-9 h-9 rounded-xl bg-indigo-600 text-white font-extrabold flex items-center justify-center text-sm shadow-sm">
+                SF
+              </div>
+              <div>
+                <div class="flex items-center gap-2">
+                  <span class="text-sm sm:text-base font-extrabold tracking-tight text-slate-900">StockFlow QR Studio</span>
+                  <span class="hidden md:inline-flex px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold tabular-nums">
+                    Stock: ${totalStock} pcs
+                  </span>
+                </div>
+                <div class="text-[11px] text-slate-500">
+                  Logged in: <span class="font-semibold text-slate-700">${escapeHtml(state.user.name)}</span> • ${escapeHtml(state.user.deviceLabel)}
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                onclick="state.syncModalOpen = true; render();"
+                class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
+              >
+                <span>Backup / Seed</span>
+              </button>
+              <button
+                type="button"
+                onclick="logoutOperator();"
+                class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700"
+              >
+                Logout
+              </button>
+            </div>
+          </div>
+
+          <!-- Sheet & Scanner Tabs -->
+          <div class="max-w-7xl mx-auto px-3 sm:px-6 pb-2.5 flex items-center gap-1.5 overflow-x-auto excel-scroll">
+            ${navItems
+              .map(
+                (tab) => `
+              <button
+                type="button"
+                onclick="state.activeView = '${tab.id}'; render(); if(state.activeView==='scanner') focusInput('scan-sku-input', false);"
+                class="px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition flex items-center gap-1.5 ${
+                  state.activeView === tab.id
+                    ? 'bg-slate-900 text-white shadow-sm'
+                    : 'bg-slate-100/80 text-slate-700 hover:bg-slate-200/70'
+                }"
+              >
+                <span>${tab.icon}</span>
+                <span>${escapeHtml(tab.label)}</span>
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+        </header>
+
+        <!-- Main Workspace Body -->
+        <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5">
+          ${activeContentHtml}
+        </main>
+
+        <!-- Modals & Toast -->
+        ${renderCameraModal()}
+        ${renderEditModal()}
+        ${renderConfirmModal()}
+        ${renderSyncModal()}
+        <div id="toast-container"></div>
+      `;
+
+      renderToast();
+    }
+
+    /**
+     * Bootstraps the application once DOM is ready.
+     */
+    window.addEventListener('DOMContentLoaded', () => {
+      loadPersistedState();
+      render();
+      if (state.user.isLoggedIn && state.activeView === 'scanner') {
+        focusInput('scan-sku-input', false);
+      }
+    });
+  </script>
+</body>
+</html>
